@@ -1,0 +1,64 @@
+import subprocess
+import sys
+
+import pytest
+
+from voice_interviewer.config import ConfigError, load_model_settings
+from voice_interviewer.model.fake import FakeModel, FakeRequest
+from voice_interviewer.model.interface import Message, ModelRateLimitError, create_model
+
+QUESTION = [Message(role="user", content="Synthetic question?")]
+
+
+def test_fake_is_labelled_in_results_and_errors():
+    model = FakeModel(["Text.", ModelRateLimitError])
+
+    assert model.generate(QUESTION).metadata.provider == "fake"
+    with pytest.raises(ModelRateLimitError) as caught:
+        model.generate(QUESTION)
+    assert caught.value.metadata.provider == "fake"
+    assert caught.value.metadata.deployment == "fake"
+    assert "fake" in str(caught.value)
+
+
+def test_fake_records_requests_as_they_were_when_sent():
+    model = FakeModel(["One.", "Two."])
+    messages = list(QUESTION)
+
+    model.generate(messages)
+    messages.append(Message(role="assistant", content="One."))
+    model.generate(messages)
+
+    assert model.requests == [FakeRequest(tuple(QUESTION), str), FakeRequest(tuple(messages), str)]
+
+
+def test_fake_fails_loudly_when_the_script_runs_out():
+    model = FakeModel(["Only one."])
+    model.generate(QUESTION)
+
+    with pytest.raises(AssertionError, match="script ran out at request 2"):
+        model.generate(QUESTION)
+
+
+def test_missing_sdk_is_a_clear_configuration_error(monkeypatch):
+    monkeypatch.setitem(sys.modules, "openai", None)
+    monkeypatch.delitem(sys.modules, "voice_interviewer.model.azure", raising=False)
+    settings = load_model_settings(
+        {
+            "VOICE_INTERVIEWER_MODEL_PROVIDER": "azure",
+            "VOICE_INTERVIEWER_MODEL_ENDPOINT": "http://127.0.0.1:9",
+            "VOICE_INTERVIEWER_MODEL_DEPLOYMENT": "synthetic-deployment",
+            "VOICE_INTERVIEWER_MODEL_API_KEY": "synthetic-key-123",
+        }
+    )
+
+    with pytest.raises(ConfigError, match=r"\[azure\]"):
+        create_model(settings)
+
+
+def test_the_interface_and_fake_do_not_import_the_sdk():
+    code = (
+        "import sys, voice_interviewer.config, voice_interviewer.model.interface, voice_interviewer.model.fake;"
+        "sys.exit('openai' in sys.modules)"
+    )
+    assert subprocess.run([sys.executable, "-c", code], timeout=60).returncode == 0

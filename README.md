@@ -4,7 +4,7 @@ An AI interviewer that runs an adaptive interview from an approved plan and prod
 
 Planned modes: applicant screening, client-interview preparation and resume practice. Scores are unvalidated drafts until the evaluation work is done.
 
-**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04) and the plan and session data models (V1-01). No person has labelled any case yet. It has no interview logic, model or speech provider, service or UI yet.
+**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01) and the text model adapter (V1-03). The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no interview logic, speech provider, service or UI yet.
 
 ## Setup
 
@@ -16,7 +16,7 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 ```
 
-On macOS or Linux, activate with `source .venv/bin/activate`.
+On macOS or Linux, activate with `source .venv/bin/activate`. To use or test the Azure adapter, install `".[dev,azure]"` instead.
 
 ## Test
 
@@ -24,7 +24,7 @@ On macOS or Linux, activate with `source .venv/bin/activate`.
 python -m pytest
 ```
 
-Tests need no network access, credentials or model provider.
+Tests need no network access, credentials or model provider. They ignore model settings on your machine and fail if anything tries to connect to another machine. Without the `[azure]` extra, the Azure tests are skipped.
 
 ## Evaluate
 
@@ -73,9 +73,44 @@ next_version = approved.plan.revise(role="Platform engineer")  # version + 1, un
 - Models are immutable. Use `model_copy(update=...)` to change one; the result is validated.
 - Log `str(error)`, not `error.errors()`, which includes the rejected values.
 
+## Text model
+
+```python
+import os
+from voice_interviewer.config import load_model_settings
+from voice_interviewer.model.interface import Message, ModelError, create_model
+
+model = create_model(load_model_settings(os.environ))      # raises ConfigError
+messages = [Message(role="user", content="Synthetic question?")]
+reply = model.generate(messages)                           # reply.content is a str
+reply = model.generate(messages, SomePydanticModel)        # reply.content is a validated SomePydanticModel
+```
+
+- `reply.metadata` has the provider, deployment, latency, attempts and token usage. A count the provider did not report is `None`, not zero.
+- A failed call raises one `ModelError` type: `ModelAuthenticationError`, `ModelTimeoutError`, `ModelRateLimitError`, `ModelProviderError`, `ModelRefusalError`, `ContentFilterError`, `TruncatedOutputError` or `InvalidOutputError`. Each has `metadata` too.
+- The timeout covers the whole call, including retries. There are no retries unless you set a limit.
+- Structured output cannot use open dictionaries, fixed-length tuples, `Any`, or a list or union as the top level; these raise `TypeError` before anything is sent.
+- In tests, use `FakeModel(["reply", ModelTimeoutError])` from `voice_interviewer.model.fake`. Its results are labelled `fake`.
+
+### Check a real deployment
+
+This sends one fixed synthetic sentence to the configured provider and may cost a few tokens. Only run it once you are authorized to use that provider.
+
+```powershell
+python -m pip install -e ".[azure]"
+$env:VOICE_INTERVIEWER_MODEL_PROVIDER = "azure"
+$env:VOICE_INTERVIEWER_MODEL_ENDPOINT = "https://<resource>.openai.azure.com"
+$env:VOICE_INTERVIEWER_MODEL_DEPLOYMENT = "<deployment name>"
+$env:VOICE_INTERVIEWER_MODEL_API_KEY = [System.Net.NetworkCredential]::new("", (Read-Host "API key" -AsSecureString)).Password
+python -m voice_interviewer.model.smoke
+python -m voice_interviewer.model.smoke --structured
+```
+
+`Read-Host` keeps the key out of your command history. Exit codes: 0 the model replied, 1 the call failed, 2 invalid configuration.
+
 ## Configuration
 
-Settings come from environment variables; see [.env.example](.env.example). Unknown values cause an error instead of falling back silently. Secrets never go in this repository or in `.env` files.
+Settings come from environment variables; see [.env.example](.env.example). Unknown values cause an error instead of falling back silently. Secrets never go in this repository or in `.env` files. The model API key is read only from `VOICE_INTERVIEWER_MODEL_API_KEY`.
 
 ## Layout
 
@@ -85,6 +120,10 @@ src/voice_interviewer/   application package
   base.py                shared validation rules for the domain models
   plan.py                interview plan, source references and approval
   session.py             transcript, evidence and coverage
+  model/interface.py     text model interface, results and errors
+  model/fake.py          scripted fake for tests
+  model/azure.py         Azure OpenAI adapter
+  model/smoke.py         one-prompt connection check
   evals/dataset.py       evaluation dataset format and validation
   evals/run.py           evaluation runner and command line
   evals/labels.py        labelling sheets, reviewer agreement and adjudication
