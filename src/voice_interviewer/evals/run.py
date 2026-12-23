@@ -75,6 +75,7 @@ def run(dataset: Dataset, subject: Subject, subject_name: str) -> Report:
     metadata = {
         "dataset": dataset.name,
         "dataset_version": dataset.version,
+        "dataset_split": dataset.split,
         "subject": subject_name,
         "app_version": version("voice-interviewer"),
         "python_version": platform.python_version(),
@@ -134,8 +135,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run(dataset, subject, subject_name=args.subject)
     for result in report.results:
         detail = "; ".join(result.reasons)
-        _print(f"{result.outcome.upper():5} {result.case_id}" + (f"  {detail}" if detail else ""))
-    _print(f"{report.counts} dataset={dataset.name} v{dataset.version} subject={args.subject}")
+        print_safe(f"{result.outcome.upper():5} {result.case_id}" + (f"  {detail}" if detail else ""))
+    print_safe(f"{report.counts} dataset={dataset.name} v{dataset.version} split={dataset.split} subject={args.subject}")
     if args.report:
         try:
             args.report.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
@@ -148,7 +149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 1 if report.counts["fail"] else 0
 
 
-def _print(text: str) -> None:
+def print_safe(text: str) -> None:
     """Print, escaping characters the output encoding lacks (redirected Windows output is often cp1252)."""
     encoding = sys.stdout.encoding or "utf-8"
     print(text.encode(encoding, "backslashreplace").decode(encoding))

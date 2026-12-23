@@ -77,6 +77,7 @@ def test_report_records_run_metadata(dataset):
 
     assert report.metadata["dataset"] == dataset.name
     assert report.metadata["dataset_version"] == dataset.version
+    assert report.metadata["dataset_split"] == "development"
     assert report.metadata["subject"] == "test"
     assert {"app_version", "python_version", "started_at", "finished_at"} <= report.metadata.keys()
 

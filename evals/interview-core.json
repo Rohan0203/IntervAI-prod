@@ -1,6 +1,7 @@
 {
   "name": "interview-core",
-  "version": 1,
+  "version": 2,
+  "split": "development",
   "description": "Synthetic single-competency interview excerpts. Each case asks: after these turns, what should the interviewer do next, and which candidate turns support evidence? All names and events are invented.",
   "cases": [
     {

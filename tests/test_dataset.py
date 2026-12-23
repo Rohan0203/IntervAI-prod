@@ -27,9 +27,9 @@ def valid_case(**overrides):
     return case
 
 
-def write_dataset(tmp_path, cases):
+def write_dataset(tmp_path, cases, **overrides):
     path = tmp_path / "dataset.json"
-    path.write_text(json.dumps({"name": "test", "version": 1, "cases": cases}))
+    path.write_text(json.dumps({"name": "test", "version": 1, "split": "development", "cases": cases} | overrides))
     return path
 
 
@@ -131,3 +131,26 @@ def test_duplicate_evidence_turns_are_reported(tmp_path):
 
     with pytest.raises(DatasetError, match="duplicate evidence turn 't2'"):
         load_dataset(write_dataset(tmp_path, [case]))
+
+
+def test_core_dataset_is_marked_as_development():
+    assert load_dataset(CORE_DATASET).split == "development"
+
+
+def test_held_out_split_is_accepted(tmp_path):
+    assert load_dataset(write_dataset(tmp_path, [valid_case()], split="held_out")).split == "held_out"
+
+
+@pytest.mark.parametrize("split", [None, "", "test", "held-out", ["held_out"]])
+def test_missing_or_unknown_split_is_reported(tmp_path, split):
+    with pytest.raises(DatasetError, match="split"):
+        load_dataset(write_dataset(tmp_path, [valid_case()], split=split))
+
+
+@pytest.mark.parametrize("content", ["[" * 100_000, "1" * 10_000], ids=["too-deep", "huge-number"])
+def test_json_that_python_refuses_to_parse_is_an_error(tmp_path, content):
+    path = tmp_path / "extreme.json"
+    path.write_text(content)
+
+    with pytest.raises(DatasetError, match="extreme.json"):
+        load_dataset(path)
