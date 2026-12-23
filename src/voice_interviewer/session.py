@@ -8,8 +8,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from voice_interviewer.base import DomainModel, Id, Text, duplicates, raise_problems
-from voice_interviewer.evals.dataset import SPEAKERS
+from voice_interviewer.base import SPEAKERS, DomainModel, Id, Text, duplicates, raise_problems
 from voice_interviewer.plan import ApprovedPlan
 
 CoverageStatus = Literal["not_assessed", "asked_no_evidence", "evidence_found"]

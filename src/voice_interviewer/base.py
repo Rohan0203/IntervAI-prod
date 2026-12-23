@@ -1,4 +1,4 @@
-"""Shared rules for the domain models in `plan` and `session`.
+"""Shared rules and vocabulary for the domain models in `plan` and `session`.
 
 Load JSON with `Model.model_validate_json(data)` and write it with
 `model_dump_json()`. Invalid input raises pydantic's `ValidationError`, whose
@@ -10,6 +10,11 @@ from collections.abc import Iterable, Mapping
 from typing import Annotated, Any, Self
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
+
+MODES = ("screening", "client_prep", "resume_practice")
+SPEAKERS = ("interviewer", "candidate")
+# What the interviewer decides about a competency after an answer.
+ACTIONS = ("record_evidence", "follow_up", "clarify", "no_evidence")
 
 # Short and free of spaces, so naming an id in an error cannot leak a conversation.
 Id = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,64}$")]

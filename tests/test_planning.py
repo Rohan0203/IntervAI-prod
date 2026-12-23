@@ -255,6 +255,23 @@ def test_warning_covers_any_overlap_in_the_source(flagged, used, warned):
     assert ("WARNING: some of this text is also used for debugging" in text) is warned
 
 
+@pytest.mark.parametrize(
+    ("flagged", "used"),
+    [
+        ("a young team of people under 30", "a young team"),
+        ("a young team", "a young team of people under 30"),
+    ],
+    ids=["later occurrence of the used quote", "later occurrence of the flagged quote"],
+)
+def test_warning_covers_later_occurrences_of_a_repeated_quote(flagged, used):
+    text = JOB_TEXT + "\nYou coach a young team. We are a young team of people under 30."
+    concern = Concern(reason="personal_characteristic", source=quote(flagged), note="Synthetic.")
+    item = requirement(sources=(quote(used),))
+    review = render_plan(plan(sources=(SourceDocument(id="jd", text=text),), competencies=(item,), concerns=(concern,)))
+
+    assert "WARNING: some of this text is also used for debugging" in review
+
+
 def test_frequent_short_quotes_do_not_make_the_review_text_slow():
     source = SourceDocument(id="jd", text="ab" * 5000)
     concern = Concern(reason="not_job_related", source=quote("a"), note="Synthetic.")

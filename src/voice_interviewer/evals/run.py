@@ -8,14 +8,17 @@ Outcomes per case:
 
 Usage:
     python -m voice_interviewer.evals.run --dataset evals/interview-core.json \
-        --subject always-follow-up [--report report.json]
+        --subject always-follow-up [--report report.json] [--show-output]
+    python -m voice_interviewer.evals.run --dataset evals/interview-moves.json --subject interviewer
     python -m voice_interviewer.evals.run --dataset evals/plan-preparation.json --subject prepare-plan
 
 `--subject` is a built-in name or `module:function`. A subject is a callable.
 For an interview_step dataset it takes a `CaseInput` and returns
-{"next_action": str, "evidence_turns": [str]}. For a plan_preparation dataset it
-takes a `PlanCaseInput` and returns an `InterviewPlan`. `prepare-plan` calls the
-configured model, which may cost money.
+{"next_action": str, "evidence_turns": [str]}. For an interview_move dataset it
+takes a `Session` and returns a `Move`. For a plan_preparation dataset it takes a
+`PlanCaseInput` and returns an `InterviewPlan`. `interviewer` works on both
+interview tasks. It and `prepare-plan` call the configured model, which may cost money.
+`--show-output` prints what the subject said, for a person to read.
 Exit code: 0 all passed, 1 any failure, 2 any error, broken setup or
 unwritable report.
 """
@@ -37,18 +40,23 @@ from typing import Any
 from voice_interviewer.config import load_model_settings
 from voice_interviewer.evals.dataset import (
     ACTIONS,
+    Case,
     CaseInput,
     Dataset,
     DatasetError,
     Expected,
+    MoveExpected,
     PlanCaseInput,
     PlanExpected,
     load_dataset,
 )
+from voice_interviewer.evals.move_check import answer_case, check_move
 from voice_interviewer.evals.plan_check import check_plan
+from voice_interviewer.interviewer import Move
 from voice_interviewer.model.interface import InvalidOutputError, TextModel, create_model
 from voice_interviewer.plan import InterviewPlan
 from voice_interviewer.planning import prepare_plan
+from voice_interviewer.session import Session
 
 Subject = Callable[[Any], Any]
 
@@ -67,8 +75,13 @@ def prepare_plan_with_configured_model(case_input: PlanCaseInput) -> InterviewPl
     return prepare_plan(case_input.job_text, case_input.mode, _configured_model()).plan
 
 
+def interview_with_configured_model(case_input: CaseInput | Session) -> dict | Move:
+    return answer_case(case_input, _configured_model())
+
+
 BUILTIN_SUBJECTS: dict[str, Subject] = {
     "always-follow-up": always_follow_up,
+    "interviewer": interview_with_configured_model,
     "prepare-plan": prepare_plan_with_configured_model,
 }
 
@@ -92,7 +105,9 @@ class Report:
     results: list[CaseResult]
 
 
-def run(dataset: Dataset, subject: Subject, subject_name: str) -> Report:
+def run(
+    dataset: Dataset, subject: Subject, subject_name: str, on_output: Callable[[Case, Any], None] | None = None
+) -> Report:
     started_at = _now()
     results = []
     for case in dataset.cases:
@@ -104,6 +119,8 @@ def run(dataset: Dataset, subject: Subject, subject_name: str) -> Report:
             results.append(CaseResult(case.id, case.behavior, "error", [f"{type(error).__name__}: {error}"]))
             continue
         else:
+            if on_output:
+                on_output(case, output)
             reasons = check(case.expected, output)
         results.append(CaseResult(case.id, case.behavior, "fail" if reasons else "pass", reasons))
 
@@ -121,8 +138,10 @@ def run(dataset: Dataset, subject: Subject, subject_name: str) -> Report:
     return Report(metadata, counts, results)
 
 
-def check(expected: Expected | PlanExpected, output: Any) -> list[str]:
+def check(expected: Expected | MoveExpected | PlanExpected, output: Any) -> list[str]:
     """Return the reasons the output does not match; empty means it passes."""
+    if isinstance(expected, MoveExpected):
+        return check_move(expected, output)
     if isinstance(expected, PlanExpected):
         return check_plan(expected, output)
     if not isinstance(output, dict):
@@ -161,6 +180,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dataset", required=True, type=Path)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--report", type=Path, help="write the full JSON report to this path")
+    parser.add_argument("--show-output", action="store_true", help="print what the subject returned for each case")
     args = parser.parse_args(argv)
 
     try:
@@ -170,7 +190,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
-    report = run(dataset, subject, subject_name=args.subject)
+    report = run(dataset, subject, args.subject, show_output if args.show_output else None)
     for result in report.results:
         detail = "; ".join(result.reasons)
         print_safe(f"{result.outcome.upper():5} {result.case_id}" + (f"  {detail}" if detail else ""))
@@ -185,6 +205,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if report.counts["error"]:
         return 2
     return 1 if report.counts["fail"] else 0
+
+
+def show_output(case: Case, output: Any) -> None:
+    """Print one output on one line, and for a move what a person should look for in its words."""
+    words = " ".join(output.text.split()) if isinstance(output, Move) else repr(output)
+    print_safe(f"OUTPUT {case.id}  {words}")
+    if isinstance(case.expected, MoveExpected):
+        print_safe(f"  READ FOR: {case.expected.read_for}")
 
 
 def print_safe(text: str) -> None:

@@ -16,8 +16,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError, model_validator
 
-from voice_interviewer.base import DomainModel, Text, raise_problems
-from voice_interviewer.evals.dataset import MODES
+from voice_interviewer.base import MODES, DomainModel, Text, raise_problems
 from voice_interviewer.model.interface import CallMetadata, InvalidOutputError, Message, TextModel, describe_problems
 from voice_interviewer.plan import (
     InterviewPlan,
@@ -30,7 +29,7 @@ from voice_interviewer.plan import (
 # Change this whenever the prompt or the draft types below change. A test checks it.
 PROMPT_VERSION = "plan-prompt-1"
 
-_PURPOSES = {
+PURPOSES = {
     "screening": "The interview screens an applicant for this job.",
     "client_prep": "The interview helps an employee prepare for a client's interview for this job.",
     "resume_practice": "The interview is practice for a person who wants this job.",
@@ -165,9 +164,9 @@ def prepare_plan(job_text: str, mode: str, model: TextModel) -> PlanProposal:
 
 
 def system_prompt(mode: str) -> str:
-    if mode not in _PURPOSES:
+    if mode not in PURPOSES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    return _PROMPT.format(purpose=_PURPOSES[mode])
+    return _PROMPT.format(purpose=PURPOSES[mode])
 
 
 def _with_ids(draft: DraftPlan) -> list[tuple[str, DraftCompetency | DraftRequirement]]:

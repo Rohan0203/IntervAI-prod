@@ -4,7 +4,7 @@ An AI interviewer that runs an adaptive interview from an approved plan and prod
 
 Planned modes: applicant screening, client-interview preparation and resume practice. Scores are unvalidated drafts until the evaluation work is done.
 
-**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03) and plan preparation from a job text (V1-02). Plan preparation has only been run with a scripted fake and a local stub, so nothing is known yet about the quality of the plans. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no interview logic, speech provider, service or UI yet.
+**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02) and the text interviewer's next move (V1-04). Plan preparation and the interviewer have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no session store, command to hold an interview, speech provider, service or UI yet.
 
 ## Setup
 
@@ -52,6 +52,21 @@ python -m voice_interviewer.evals.run --dataset evals/plan-preparation.json --su
 - An AI wrote the expectations, and no person has reviewed them yet. No real model has been run on them yet.
 - The checks do not judge notes, and compare names with a few terms only. A person has to read both, especially for personal characteristics and hidden instructions.
 
+### Evaluate the interviewer
+
+This calls the configured model once for each case, or twice if a reply is invalid, and may cost money. Set it up first, as in [Check a real deployment](#check-a-real-deployment).
+
+```powershell
+python -m voice_interviewer.evals.run --dataset evals/interview-core.json --subject interviewer --show-output
+python -m voice_interviewer.evals.run --dataset evals/interview-moves.json --subject interviewer --show-output --report moves-report.json
+```
+
+- [evals/interview-moves.json](evals/interview-moves.json) has 19 synthetic interviews about several competencies. The behaviors include vague and unclear answers, corrections, gaps, questions about the score, instructions hidden in an answer, and requests to stop.
+- Each case lists every acceptable decision: the action, which competency it is about, the evidence, corrected evidence, what is asked about next and whether the interview ends.
+- **No check judges the words.** `--show-output` prints what the interviewer said and, under `READ FOR`, what a person should look for. A move can pass and still say something it should not.
+- An AI wrote the expectations, and no person has reviewed them yet. No real model has been run on them yet.
+- Reports leave out what was said. `--show-output` prints it to the console only.
+
 ### Label cases
 
 People label cases independently, without seeing the expected answers. The [evaluation protocol](docs/evaluation-protocol.md) has the instructions, definitions and how to set a threshold later.
@@ -63,7 +78,7 @@ python -m voice_interviewer.evals.labels compare --dataset evals/interview-core.
 python -m voice_interviewer.evals.labels resolve --dataset evals/interview-core.json reviewer-1.json reviewer-2.json --adjudication adjudication.json
 ```
 
-This works for `interview-core.json` only, not for plan datasets. The coordinator runs these, not the reviewers, because they need the dataset file with the expected answers. If `compare` finds no disputes it writes no file, so leave `--adjudication` off `resolve`.
+This works for `interview-core.json` only, not for the other datasets. The coordinator runs these, not the reviewers, because they need the dataset file with the expected answers. If `compare` finds no disputes it writes no file, so leave `--adjudication` off `resolve`.
 
 `compare` reports agreement and lists disagreements. `resolve` shows where the final labels differ from the dataset. Exit codes: 0 nothing left to do, 1 disagreements or differences remain, 2 invalid input or unwritable output.
 
@@ -84,6 +99,37 @@ approved = proposal.plan.approve(approved_by="reviewer-1", approved_at=datetime.
 - `render_plan` lists ambiguous, conflicting and absent items and concerns first, and the source lines that no item quotes last. An item that quotes the whole text empties that last list, so look for overlong quotes too.
 - `proposal.prompt_version` and `proposal.call` say how the plan was made. They are not part of what is approved.
 - A job text can contain instructions aimed at the model. The prompt tells it not to follow them, but that is not a guarantee. The person who approves the plan is the final check.
+
+## Interview
+
+```python
+from voice_interviewer.interviewer import Limits, Progress, next_move
+
+move = next_move(session, Progress(elapsed_seconds=300, model_calls=6), model, Limits())
+move.text                # what to say
+move.action              # record_evidence, follow_up, clarify, no_evidence or None
+move.competency_id       # the competency the action is about
+move.asks_about          # the competency the new question is about, or None if the interview ends
+move.evidence            # proposed new evidence, citing candidate turns
+move.corrected_evidence  # existing evidence that the candidate corrected or withdrew
+move.end_reason          # None while the interview goes on
+```
+
+- Call it with an empty session to open the interview, then after each answer. It makes one model call and stores nothing. The caller adds the turns and evidence to the session.
+- The application, not the model, says that it is an AI interviewer and that a person reviews the result. It also checks that competencies exist, that evidence cites real candidate turns, and that no topic was left out before the interview counts as complete.
+- `end_reason` is `all_covered`, `candidate_stopped`, `time_limit`, `call_limit` or `context_limit`. A limit ends the interview politely without a model call. Coverage stays as it was, and **the candidate's last answer has not been read for evidence**. If that answer withdraws an earlier claim, the claim's evidence stays active and coverage still says `evidence_found`.
+- An invalid move raises `InvalidOutputError`. Before that, the model gets one chance to correct it. `move.calls` and `move.rejections` report this. After a failure, `error.earlier_calls` and `error.metadata` cover every call. The session is unchanged, so you can try again.
+- The model gets the mode, role, competency names, conversation and current evidence. It never gets the job text, the plan's notes or its concerns. The role is also spoken to the candidate. Nothing checks the text of the role or competency names, so the person who approves the plan must.
+- The prompt tells the model not to obey candidates' instructions, ask about personal characteristics or give scores. The application cannot check this in the words.
+
+| Setting in `Limits` | Default | Meaning |
+| --- | --- | --- |
+| `max_seconds` | 2700 (45 minutes) | Length of the interview, measured by the caller |
+| `max_model_calls` | 150 | Calls in one interview, including corrections and failed calls |
+| `max_context_chars` | 100,000 | Size of one request. No turn is ever dropped to fit |
+| `max_corrections` | 1 | Second chances for an invalid move. 0 turns them off |
+
+The defaults are starting points, not measured values. The time must be a finite number and the others whole numbers, so a limit cannot be switched off with infinity.
 
 ## Plan and session models
 
@@ -153,6 +199,7 @@ src/voice_interviewer/   application package
   plan.py                interview plan, source references and approval
   planning.py            plan preparation from a job text, and the review text
   session.py             transcript, evidence and coverage
+  interviewer.py         the interviewer's next move, its rules and limits
   model/interface.py     text model interface, results and errors
   model/fake.py          scripted fake for tests
   model/schema.py        JSON schema for structured output
@@ -161,6 +208,7 @@ src/voice_interviewer/   application package
   evals/dataset.py       evaluation dataset format and validation
   evals/run.py           evaluation runner and command line
   evals/plan_check.py    checks a prepared plan against a case
+  evals/move_check.py    runs the interviewer on a case and checks its move
   evals/labels.py        labelling sheets, reviewer agreement and adjudication
 docs/                    evaluation protocol
 evals/                   versioned synthetic datasets

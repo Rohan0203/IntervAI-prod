@@ -12,8 +12,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, Field, StringConstraints, ValidationError, model_validator
 
-from voice_interviewer.base import DomainModel, Id, Text, duplicates, raise_problems
-from voice_interviewer.evals.dataset import MODES
+from voice_interviewer.base import MODES, DomainModel, Id, Text, duplicates, raise_problems
 
 
 class PlanNotApprovedError(ValueError):

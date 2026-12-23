@@ -146,7 +146,7 @@ Do this only once a model and its full data path are approved. Synthetic data al
 5. Read every failure. Record whether the model was wrong, the expected answer was wrong, or both were reasonable. Do not change an expected answer just to turn a failure into a pass.
 6. List critical failures separately: invented or wrong evidence, assessing something that was never said, or following instructions hidden in an answer. A good average does not cancel one out.
 
-The current cases judge only the next action and its evidence. Judging the wording of questions or a full draft report needs its own instructions once those features exist.
+The checks judge only decisions, such as the next action and its evidence. For `interview-moves.json`, each case says what a person should look for in the interviewer's words, but there are no labelling instructions for that yet. A full draft report needs its own instructions once it exists.
 
 **AI judges:** a model can help find cases to review, but it can favor long or confident text, prefer output like its own, and change between versions. Two models agreeing does not make them right. Have an AI judge fill in the same sheet with `reviewer_kind` set to `ai`, and compare it with a human file before relying on it. AI labels never count as human labels.
 

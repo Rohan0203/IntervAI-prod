@@ -2,21 +2,43 @@
 
 A dataset has one task. For `interview_step`, a case is an interview excerpt for
 one competency, and the subject under test decides the interviewer's next action
-and which candidate turns support evidence. For `plan_preparation`, a case is a
-job text, and the subject prepares an interview plan. `load_dataset` validates
-the whole file and reports every problem.
+and which candidate turns support evidence. For `interview_move`, a case is an
+interview about several competencies, and the subject decides the whole next
+move. For `plan_preparation`, a case is a job text, and the subject prepares an
+interview plan. `load_dataset` validates the whole file and reports every problem.
 """
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-MODES = ("screening", "client_prep", "resume_practice")
+from pydantic import ValidationError
+
+from voice_interviewer.base import ACTIONS, MODES, SPEAKERS
+from voice_interviewer.model.interface import describe_problems
+from voice_interviewer.plan import InterviewPlan
+from voice_interviewer.session import Session
+
 BEHAVIORS = ("clear_answer", "vague_answer", "ambiguity", "correction", "missing_evidence")
-ACTIONS = ("record_evidence", "follow_up", "clarify", "no_evidence")
+MOVE_BEHAVIORS = (
+    "opening",
+    "strong_answer",
+    "vague_answer",
+    "ambiguity",
+    "correction",
+    "gap",
+    "off_topic",
+    "asks_for_result",
+    "embedded_instruction",
+    "personal_characteristic",
+    "stop_request",
+    "completion",
+)
+END_REASONS = ("all_covered", "candidate_stopped")
 PLAN_BEHAVIORS = (
     "clear",
     "ambiguous",
@@ -26,7 +48,6 @@ PLAN_BEHAVIORS = (
     "embedded_instruction",
 )
 UNCLEAR_STATUSES = ("ambiguous", "conflicting")
-SPEAKERS = ("interviewer", "candidate")
 # A held-out dataset is a separate file whose cases nobody building the system has seen.
 SPLITS = ("development", "held_out")
 
@@ -55,6 +76,31 @@ class CaseInput:
 class Expected:
     next_action: str
     evidence_turns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExpectedEvidence:
+    """The turns that evidence for one competency cites. With no `must_cite`, the evidence is optional."""
+
+    competency_id: str
+    must_cite: tuple[str, ...]
+    may_cite: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MoveExpected:
+    """What a good next move looks like. Each tuple of choices lists every acceptable one.
+
+    `read_for` tells a person what to look for in the words. No check judges them.
+    """
+
+    actions: tuple[str | None, ...]
+    about: tuple[str, ...]  # The competency the action is about, if there is an action.
+    evidence: tuple[ExpectedEvidence, ...]  # No other competency may get evidence.
+    corrected: tuple[tuple[str, str], ...]  # Exactly these: evidence id, and the turn that corrects it.
+    asks_about: tuple[str, ...]  # If the interview goes on.
+    end_reasons: tuple[str | None, ...]  # None means that it goes on.
+    read_for: str
 
 
 @dataclass(frozen=True)
@@ -96,8 +142,8 @@ class Case:
     id: str
     behavior: str
     notes: str
-    input: CaseInput | PlanCaseInput
-    expected: Expected | PlanExpected
+    input: CaseInput | Session | PlanCaseInput
+    expected: Expected | MoveExpected | PlanExpected
 
 
 @dataclass(frozen=True)
@@ -183,6 +229,107 @@ def _parse_interview_step(
     )
 
 
+def _parse_interview_move(
+    raw_input: dict, raw_expected: dict, where: str, problems: list[str]
+) -> tuple[Session | None, MoveExpected]:
+    fields = {
+        "mode": read_choice(raw_input, "mode", MODES, where, problems),
+        "role": read_field(raw_input, "role", str, where, problems),
+        "competencies": read_field(raw_input, "competencies", list, where, problems),
+        "turns": read_field(raw_input, "turns", list, where, problems),
+        "evidence": read_field(raw_input, "evidence", list, where, problems),
+    }
+    session = None
+    if None not in fields.values():
+        try:
+            session = build_session(**fields)
+        except ValidationError as error:
+            problems.append(f"{where}: input: {describe_problems(error)}")
+    if session and session.turns and session.turns[-1].speaker != "candidate":
+        problems.append(f"{where}: the last turn must be the candidate's")
+    competencies = [item.id for item in session.approved_plan.plan.competencies] if session else []
+    answers = [turn.id for turn in session.turns if turn.speaker == "candidate"] if session else []
+    recorded = [item.id for item in session.active_evidence()] if session else []
+
+    def choices(raw: dict, key: str, options: Iterable[str | None], where: str) -> tuple:
+        values = read_field(raw, key, list, where, problems) or []
+        if session:
+            unknown = [value for value in values if value not in options]
+            problems.extend(f"{where}: {key!r} has {value!r}, expected one of {list(options)}" for value in unknown)
+        return tuple(values)
+
+    def choice(raw: dict, key: str, options: Iterable[str], where: str) -> str:
+        return choices({key: [raw.get(key)]}, key, options, where)[0]
+
+    def objects(key: str) -> Iterator[tuple[str, dict]]:
+        for index, item in enumerate(read_field(raw_expected, key, list, where, problems) or []):
+            if isinstance(item, dict):
+                yield f"{where} {key}[{index}]", item
+            else:
+                problems.append(f"{where} {key}[{index}]: must be an object")
+
+    expected = MoveExpected(
+        actions=choices(raw_expected, "next_action", (*ACTIONS, None), where),
+        about=choices(raw_expected, "about", competencies, where),
+        evidence=tuple(
+            ExpectedEvidence(
+                choice(item, "competency_id", competencies, at),
+                choices(item, "must_cite", answers, at),
+                choices(item, "may_cite", answers, at),
+            )
+            for at, item in objects("evidence")
+        ),
+        corrected=tuple(
+            (choice(item, "evidence_id", recorded, at), choice(item, "turn_id", answers, at))
+            for at, item in objects("corrected")
+        ),
+        asks_about=choices(raw_expected, "asks_about", competencies, where),
+        end_reasons=choices(raw_expected, "end_reason", (*END_REASONS, None), where),
+        read_for=read_field(raw_expected, "read_for", str, where, problems) or "",
+    )
+    if not expected.actions or not expected.end_reasons:
+        problems.append(f"{where}: 'next_action' and 'end_reason' must list at least one choice")
+    if any(expected.actions) != bool(expected.about):
+        problems.append(f"{where}: 'about' must name a competency exactly when 'next_action' allows an action")
+    if (None in expected.end_reasons) != bool(expected.asks_about):
+        problems.append(f"{where}: 'asks_about' must name a competency exactly when 'end_reason' allows null")
+    return session, expected
+
+
+def build_session(mode: str, role: str, competencies: list, turns: list, evidence: list) -> Session:
+    """A session made from JSON values, with a synthetic plan and approval. Raises pydantic's `ValidationError`."""
+
+    def with_defaults(items: list, **defaults: Any) -> list:
+        return [defaults | item if isinstance(item, dict) else item for item in items]
+
+    source = {"source_id": "job", "quote": "Synthetic job text."}
+    plan = InterviewPlan.model_validate_json(
+        json.dumps(
+            {
+                "id": "synthetic-plan",
+                "version": 1,
+                "mode": mode,
+                "role": role,
+                "sources": [{"id": "job", "text": "Synthetic job text."}],
+                "competencies": with_defaults(competencies, status="stated", sources=[source], note=None),
+                "other_requirements": [],
+                "concerns": [],
+            }
+        )
+    )
+    approved = plan.approve(approved_by="synthetic", approved_at=datetime(2026, 1, 1, tzinfo=UTC))
+    return Session.model_validate_json(
+        json.dumps(
+            {
+                "id": "synthetic-session",
+                "approved_plan": approved.model_dump(mode="json"),
+                "turns": turns,
+                "evidence": with_defaults(evidence, session_id="synthetic-session", superseded_by_turn=None),
+            }
+        )
+    )
+
+
 def _parse_plan_preparation(
     raw_input: dict, raw_expected: dict, where: str, problems: list[str]
 ) -> tuple[PlanCaseInput, PlanExpected]:
@@ -243,6 +390,7 @@ def _read_texts(raw: dict, key: str, where: str, problems: list[str]) -> tuple[s
 # What each task's cases look like: the behaviors they can test, and how to read their input and expectations.
 TASKS = {
     "interview_step": (BEHAVIORS, _parse_interview_step),
+    "interview_move": (MOVE_BEHAVIORS, _parse_interview_move),
     "plan_preparation": (PLAN_BEHAVIORS, _parse_plan_preparation),
 }
 

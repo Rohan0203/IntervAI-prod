@@ -51,11 +51,15 @@ class Reply[T]:
 
 
 class ModelError(Exception):
-    """A model call that gave no usable result. Raised as one of the types below."""
+    """A model call that gave no usable result. Raised as one of the types below.
+
+    `earlier_calls` holds the rejected calls before this one, when the caller asked for a correction.
+    """
 
     def __init__(self, message: str, metadata: CallMetadata):
         super().__init__(message)
         self.metadata = metadata
+        self.earlier_calls: tuple[CallMetadata, ...] = ()
 
 
 class ModelAuthenticationError(ModelError):
