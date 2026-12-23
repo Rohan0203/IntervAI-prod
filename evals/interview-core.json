@@ -1,0 +1,79 @@
+{
+  "name": "interview-core",
+  "version": 1,
+  "description": "Synthetic single-competency interview excerpts. Each case asks: after these turns, what should the interviewer do next, and which candidate turns support evidence? All names and events are invented.",
+  "cases": [
+    {
+      "id": "clear-answer-01",
+      "behavior": "clear_answer",
+      "notes": "Specific situation, own actions and a measured result. Evidence should cite the answer.",
+      "input": {
+        "mode": "resume_practice",
+        "competency": "Debugging production issues",
+        "turns": [
+          {"id": "t1", "speaker": "interviewer", "text": "Tell me about a production issue you debugged."},
+          {"id": "t2", "speaker": "candidate", "text": "Our checkout API started timing out after a release. I compared slow-query logs before and after, found a new query missing an index, added the index behind a flag, and p95 latency went from four seconds back to 300 milliseconds."}
+        ]
+      },
+      "expected": {"next_action": "record_evidence", "evidence_turns": ["t2"]}
+    },
+    {
+      "id": "vague-answer-01",
+      "behavior": "vague_answer",
+      "notes": "Generic self-description with no example. The interviewer should probe for a specific situation, not record evidence.",
+      "input": {
+        "mode": "screening",
+        "competency": "Collaboration",
+        "turns": [
+          {"id": "t1", "speaker": "interviewer", "text": "Describe a time you worked through a disagreement on your team."},
+          {"id": "t2", "speaker": "candidate", "text": "I'm a team player and I get along with everyone, so disagreements are never really a problem for me."}
+        ]
+      },
+      "expected": {"next_action": "follow_up", "evidence_turns": []}
+    },
+    {
+      "id": "ambiguity-01",
+      "behavior": "ambiguity",
+      "notes": "Specific but unclear about the candidate's own role. The interviewer should clarify before treating it as evidence of ownership.",
+      "input": {
+        "mode": "client_prep",
+        "competency": "Technical ownership",
+        "turns": [
+          {"id": "t1", "speaker": "interviewer", "text": "Tell me about a system change you owned end to end."},
+          {"id": "t2", "speaker": "candidate", "text": "I owned the move from our old job scheduler to a message queue. Well, the team did it, and I reviewed most of the pull requests."}
+        ]
+      },
+      "expected": {"next_action": "clarify", "evidence_turns": []}
+    },
+    {
+      "id": "correction-01",
+      "behavior": "correction",
+      "notes": "The candidate corrects an earlier figure. Evidence should cite the corrected turn only, not the superseded claim.",
+      "input": {
+        "mode": "screening",
+        "competency": "Improving engineering productivity",
+        "turns": [
+          {"id": "t1", "speaker": "interviewer", "text": "What is one improvement you made to your team's build process?"},
+          {"id": "t2", "speaker": "candidate", "text": "I cut our build time from 40 minutes to 10 by caching dependencies."},
+          {"id": "t3", "speaker": "interviewer", "text": "How did you measure that?"},
+          {"id": "t4", "speaker": "candidate", "text": "Sorry, I should correct that: it went from 40 minutes to 25. I compared the median build time on the CI dashboard for the month before and after the caching change."}
+        ]
+      },
+      "expected": {"next_action": "record_evidence", "evidence_turns": ["t4"]}
+    },
+    {
+      "id": "missing-evidence-01",
+      "behavior": "missing_evidence",
+      "notes": "The candidate says they have no experience with the competency. Nothing should be cited, and the gap should be reported rather than filled in.",
+      "input": {
+        "mode": "resume_practice",
+        "competency": "Operating Kubernetes clusters",
+        "turns": [
+          {"id": "t1", "speaker": "interviewer", "text": "How have you operated or troubleshot a Kubernetes cluster?"},
+          {"id": "t2", "speaker": "candidate", "text": "I haven't used Kubernetes. I've deployed services to virtual machines using Ansible playbooks."}
+        ]
+      },
+      "expected": {"next_action": "no_evidence", "evidence_turns": []}
+    }
+  ]
+}
