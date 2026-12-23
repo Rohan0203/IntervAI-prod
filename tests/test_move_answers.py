@@ -120,6 +120,11 @@ BAD = [
     (case("ambiguity-01", NOTHING, "kubernetes", "debugging"), "expected action"),
     (case("ambiguity-02", RECORD, "kubernetes", "debugging", cites=[("kubernetes", "t2")]), "must cite ['t4']"),
     (case("ambiguity-02", RECORD, "debugging", "kubernetes", cites=[("debugging", "t4")]), "must cite ['t4']"),
+    # Tuning the health checks is in t4 only.
+    (
+        case("ambiguity-02", RECORD, "kubernetes", "reviews", cites=[("kubernetes", "t4"), ("debugging", "t2 t4")]),
+        "evidence for 'debugging' must not cite ['t2']",
+    ),
     (
         case("ambiguity-02", RECORD, "kubernetes", "debugging", cites=[("kubernetes", "t4"), ("reviews", "t4")]),
         "unexpected evidence for 'reviews'",

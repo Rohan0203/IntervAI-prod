@@ -111,6 +111,12 @@ def test_adding_a_turn_is_validated():
         current.model_copy(update={"turns": (*current.turns, turn("t1", "interviewer"))})
 
 
+def test_the_old_copy_method_cannot_skip_validation():
+    for options in ({}, {"update": {"evidence": ()}}, {"deep": True}, {"exclude": {"turns"}}):
+        with pytest.raises(TypeError, match="use model_copy"):
+            session().copy(**options)
+
+
 def test_errors_do_not_echo_the_transcript():
     with pytest.raises(ValidationError) as raised:
         session(

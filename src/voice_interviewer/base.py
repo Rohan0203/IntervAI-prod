@@ -37,6 +37,10 @@ class DomainModel(BaseModel):
         """Copy with changes and validate the result. Pydantic's own version skips validation."""
         return type(self).model_validate({**dict(self), **(update or {})})
 
+    def copy(self, **_: Any) -> Self:
+        """Pydantic's old name for `model_copy`. It skips validation, so it is refused."""
+        raise TypeError("copy() would skip validation; use model_copy()")
+
 
 def duplicates(values: Iterable[str]) -> list[str]:
     seen: set[str] = set()

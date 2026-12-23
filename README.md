@@ -4,7 +4,7 @@ An AI interviewer that runs an adaptive interview from an approved plan and prod
 
 Planned modes: applicant screening, client-interview preparation and resume practice. Scores are unvalidated drafts until the evaluation work is done.
 
-**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02) and the text interviewer's next move (V1-04). Plan preparation and the interviewer have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no session store, command to hold an interview, speech provider, service or UI yet.
+**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02), the text interviewer's next move (V1-04) and the session store (V1-05). Sessions are kept in memory only and are lost when the process ends. Plan preparation and the interviewer have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no durable storage, sign-in, command to hold an interview, speech provider, service or UI yet.
 
 ## Setup
 
@@ -100,7 +100,58 @@ approved = proposal.plan.approve(approved_by="reviewer-1", approved_at=datetime.
 - `proposal.prompt_version` and `proposal.call` say how the plan was made. They are not part of what is approved.
 - A job text can contain instructions aimed at the model. The prompt tells it not to follow them, but that is not a guarantee. The person who approves the plan is the final check.
 
-## Interview
+## Hold an interview
+
+```python
+from voice_interviewer.conduct import close_session, create_session, resume_session, take_step
+from voice_interviewer.store import InMemorySessionStore
+
+store = InMemorySessionStore()
+record = create_session(store, "user-1", approved)        # approved is an ApprovedPlan
+who = {"user_id": "user-1", "session_id": record.session.id}
+
+result = take_step(store, model, **who, request_id="r1")  # opens the interview
+result.turn.text                                          # what the interviewer says
+result = take_step(store, model, **who, request_id="r2", answer="I fixed a slow query.")
+result.record.ended                                       # True once the interview is over
+```
+
+- **Each answer needs a new `request_id`.** Sending the same request again returns the stored reply. The same id with a different answer raises `RequestMismatchError`.
+- **If the model fails,** `take_step` raises the `ModelError`. The answer is kept and only the calls are added. Send the same request again to continue, which helps with a passing problem such as a timeout. `record.waiting()` names the request that has no reply yet. Until it has one, another answer raises `SessionStateError`.
+- **If an answer can never get a reply,** for example because the provider's content filter always blocks it (`ContentFilterError`), sending it again does not help, and a rephrased answer is refused. For now the only way out is to end the interview with `close_session`. The answer is then listed in `record.unread_answers()`.
+- **Ownership:** every operation takes the acting user's id. A session that belongs to someone else raises the same `SessionNotFoundError` as one that does not exist. This is not a sign-in: the code trusts the id it is given.
+- **Two requests at once:** no lock is held during a model call. If the same request is running twice, both call the model, one reply is stored, both callers get it, and both calls are counted.
+
+| Status | Meaning | Can be resumed |
+| --- | --- | --- |
+| `created` | Waiting for the first question | |
+| `in_progress` | The first question was asked | |
+| `finished` | See `record.end_reason` | Only after `candidate_stopped` |
+| `abandoned` | The candidate went away. Set with `close_session` | Yes |
+| `failed` | It could not go on. Set with `close_session` | Yes |
+
+- `close_session(store, user_id, session_id, how)` takes `candidate_stopped`, `abandoned` or `failed`. An ended session takes no turns or evidence until `resume_session`, which is recorded in `record.history`. The session goes back to the status it had: `in_progress`, or `created` if no question was asked yet.
+- **Time** runs from the first question until the interview ends. The candidate's silences, model calls and failures count, because the application cannot tell why it is quiet. The time between an end and a resume does not count. To pause the clock, close the session as `abandoned` and resume it.
+
+What the record adds to the transcript and evidence:
+
+```python
+record = store.load("user-1", record.session.id)
+record.session.coverage()  # not_assessed, asked_no_evidence or evidence_found
+record.gaps()              # {"kubernetes": "t10"}: left because the candidate had nothing to offer, and the answer
+record.unread_answers()    # ("t16",): answers no model has read, so a withdrawal in them was not applied
+record.steps               # each answer, its reply and how the interviewer judged the answer
+record.calls               # for metrics: prompt version, deployment, latency, attempts, tokens and error type
+record.history             # each status, with its time and end reason
+```
+
+- A competency that is `asked_no_evidence` and not in `gaps()` was not answered, or got an answer that settled nothing. A gap is the interviewer's reading, not a finding.
+- `calls` holds nothing that was sent or said.
+- The plan, turns, evidence and calls already recorded cannot be replaced. Evidence can only be marked as corrected, once.
+
+## The interviewer's next move
+
+`take_step` calls this for you. Use it directly only for a move that should not be stored.
 
 ```python
 from voice_interviewer.interviewer import Limits, Progress, next_move
@@ -115,7 +166,7 @@ move.corrected_evidence  # existing evidence that the candidate corrected or wit
 move.end_reason          # None while the interview goes on
 ```
 
-- Call it with an empty session to open the interview, then after each answer. It makes one model call and stores nothing. The caller adds the turns and evidence to the session.
+- Call it with an empty session to open the interview, then after each answer. It makes one model call and stores nothing.
 - The application, not the model, says that it is an AI interviewer and that a person reviews the result. It also checks that competencies exist, that evidence cites real candidate turns, and that no topic was left out before the interview counts as complete.
 - `end_reason` is `all_covered`, `candidate_stopped`, `time_limit`, `call_limit` or `context_limit`. A limit ends the interview politely without a model call. Coverage stays as it was, and **the candidate's last answer has not been read for evidence**. If that answer withdraws an earlier claim, the claim's evidence stays active and coverage still says `evidence_found`.
 - An invalid move raises `InvalidOutputError`. Before that, the model gets one chance to correct it. `move.calls` and `move.rejections` report this. After a failure, `error.earlier_calls` and `error.metadata` cover every call. The session is unchanged, so you can try again.
@@ -148,7 +199,7 @@ next_version = approved.plan.revise(role="Platform engineer")  # version + 1, un
 - `concerns` are passages that must not be assessed, such as a personal characteristic. They are for the reviewer, not the interviewer.
 - A `Session` needs an `ApprovedPlan`. Its evidence must cite candidate turns in the same session. A corrected claim stays, marked with the turn that superseded it.
 - `Session.coverage()` gives `not_assessed`, `asked_no_evidence` or `evidence_found` for each competency. There is no score.
-- Models are immutable. Use `model_copy(update=...)` to change one; the result is validated.
+- Models are immutable. Use `model_copy(update=...)` to change one; the result is validated. Pydantic's old `copy()` skips validation, so it raises `TypeError`.
 - Log `str(error)`, not `error.errors()`, which includes the rejected values.
 
 ## Text model
@@ -200,6 +251,9 @@ src/voice_interviewer/   application package
   planning.py            plan preparation from a job text, and the review text
   session.py             transcript, evidence and coverage
   interviewer.py         the interviewer's next move, its rules and limits
+  record.py              what is kept about a session, its lifecycle and what may change
+  store.py               session store interface and the in-memory store
+  conduct.py             create a session, take a step, close and resume
   model/interface.py     text model interface, results and errors
   model/fake.py          scripted fake for tests
   model/schema.py        JSON schema for structured output

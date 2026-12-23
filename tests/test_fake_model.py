@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from voice_interviewer.config import ConfigError, load_model_settings
 from voice_interviewer.model.fake import FakeModel, FakeRequest
-from voice_interviewer.model.interface import Message, ModelRateLimitError, create_model
+from voice_interviewer.model.interface import CallMetadata, Message, ModelRateLimitError, create_model
 
 QUESTION = [Message(role="user", content="Synthetic question?")]
 
@@ -21,6 +21,12 @@ def test_fake_is_labelled_in_results_and_errors():
     assert caught.value.metadata.provider == "fake"
     assert caught.value.metadata.deployment == "fake"
     assert "fake" in str(caught.value)
+
+
+@pytest.mark.parametrize("latency", [float("nan"), float("inf"), float("-inf")])
+def test_a_latency_that_cannot_be_saved_is_refused(latency):
+    with pytest.raises(ValueError, match="latency_seconds must be a finite number"):
+        CallMetadata(provider="fake", deployment="fake", latency_seconds=latency, attempts=1)
 
 
 def test_fake_records_requests_as_they_were_when_sent():

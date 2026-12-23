@@ -1,12 +1,16 @@
 """One whole interview. Both sides are scripted, so it shows the wiring and the rules, not a model's skill."""
 
 import json
+from datetime import UTC, datetime, timedelta
 
+import pytest
 from synthetic import approved_plan, requirement
 
-from voice_interviewer.interviewer import Limits, Progress, next_move
+from voice_interviewer.conduct import create_session, take_step
+from voice_interviewer.interviewer import Limits, Progress
 from voice_interviewer.model.fake import FakeModel
-from voice_interviewer.session import Session, Turn
+from voice_interviewer.model.interface import ModelTimeoutError
+from voice_interviewer.store import InMemorySessionStore
 
 
 def reply(text, action=None, about=None, ask=None, evidence=(), corrections=(), end=None):
@@ -87,65 +91,86 @@ SCRIPT = [
 LAST_ANSWER = "I would give them a rough time for the next update. Also"
 
 
+START = datetime(2026, 12, 24, 9, 0, tzinfo=UTC)
+FAILS_AT = 4  # The model times out once on this answer, the one with the correction.
+
+
 def play():
-    """Return the finished session, the moves, and the model. This stands in for the V1-05 session store."""
+    """Hold the interview through the store. Return the final record and the model.
+
+    One answer comes each minute. The model fails once partway, and the same request is sent again.
+    """
     plan = approved_plan()
     review = requirement(id="code-review", name="Reviewing other developers' code")
     plan = plan.plan.revise(competencies=(*plan.plan.competencies, review)).approve(
         approved_by="synthetic", approved_at=plan.approval.approved_at
     )
-    state = Session(id="session-1", approved_plan=plan, turns=(), evidence=())
-    model = FakeModel([text for _, text in SCRIPT])
-    limits = Limits(max_seconds=len(SCRIPT) * 60)
-    moves = []
+    script = [text for _, text in SCRIPT]
+    model = FakeModel([*script[:FAILS_AT], ModelTimeoutError, *script[FAILS_AT:]])
+    store = InMemorySessionStore()
+    session_id = create_session(store, "user-1", plan, clock=lambda: START).session.id
+
     for minute, answer in enumerate([*(answer for answer, _ in SCRIPT), LAST_ANSWER]):
-        turns = state.turns
-        if answer:
-            turns += (Turn(id=f"t{len(turns) + 1}", speaker="candidate", text=answer, asks_about=()),)
-        state = state.model_copy(update={"turns": turns})
-        move = next_move(state, Progress(elapsed_seconds=minute * 60, model_calls=len(model.requests)), model, limits)
-        corrected = {item.id: item for item in move.corrected_evidence}
-        spoken = Turn(
-            id=f"t{len(turns) + 1}",
-            speaker="interviewer",
-            text=move.text,
-            asks_about=(move.asks_about,) if move.asks_about else (),
-        )
-        state = state.model_copy(
-            update={
-                "turns": (*turns, spoken),
-                "evidence": tuple(corrected.get(item.id, item) for item in state.evidence) + move.evidence,
-            }
-        )
-        moves.append(move)
-    return state, moves, model
+        def send():
+            return take_step(
+                store, model, user_id="user-1", session_id=session_id, request_id=f"r{minute}", answer=answer,
+                limits=Limits(max_seconds=len(SCRIPT) * 60), clock=lambda: START + timedelta(minutes=minute),
+            )  # fmt: skip
+
+        if minute == FAILS_AT:
+            before = store.load("user-1", session_id)
+            with pytest.raises(ModelTimeoutError):
+                send()
+            failed = store.load("user-1", session_id)
+            assert failed.session.turns[:-1] == before.session.turns
+            assert failed.session.turns[-1].text == answer
+            assert (failed.session.evidence, failed.history) == (before.session.evidence, before.history)
+        send()
+        assert send().record == store.load("user-1", session_id)  # Sent twice by mistake, which changes nothing.
+    return store.load("user-1", session_id), model
 
 
-def test_a_whole_interview_adapts_and_ends_at_the_time_limit():
-    state, moves, model = play()
+def test_a_whole_interview_adapts_survives_a_failure_and_ends_at_the_time_limit():
+    record, model = play()
+    session = record.session
 
-    assert [move.action for move in moves] == [
+    assert [step.action for step in record.steps] == [
         None, "follow_up", "clarify", "record_evidence", "record_evidence", "no_evidence", "follow_up",
         "record_evidence", None,
     ]  # fmt: skip
-    assert [move.end_reason for move in moves] == [None] * 8 + ["time_limit"]
-    assert state.turns[0].text.startswith("Hello, I am an AI interviewer.")
-    assert "did not get to every topic" in moves[-1].text
-    assert state.coverage() == {
+    assert [turn.id for turn in session.turns] == [f"t{number}" for number in range(1, 18)]
+    assert [turn.text for turn in session.turns if turn.speaker == "candidate"] == [
+        *(answer for answer, _ in SCRIPT[1:]), LAST_ANSWER,
+    ]  # fmt: skip
+    assert session.turns[0].text.startswith("Hello, I am an AI interviewer.")
+    assert "did not get to every topic" in session.turns[-1].text
+    assert session.coverage() == {
         "debugging": "evidence_found",
         "kubernetes": "asked_no_evidence",
         "incident-communication": "evidence_found",
         "code-review": "not_assessed",
     }
-    assert [(item.id, item.superseded_by_turn) for item in state.evidence] == [("e1", "t8"), ("e2", None), ("e3", None)]
-    assert state.evidence[1].turn_ids == ("t6", "t8")  # The uncorrected work, and the corrected figure.
-    assert len(model.requests) == len(SCRIPT)  # One call for each move, and none for the closing.
+    assert [(item.id, item.superseded_by_turn) for item in session.evidence] == [
+        ("e1", "t8"), ("e2", None), ("e3", None),
+    ]  # fmt: skip
+    assert session.evidence[1].turn_ids == ("t6", "t8")  # The uncorrected work, and the corrected figure.
+
+    assert [(change.status, change.end_reason) for change in record.history] == [
+        ("created", None), ("in_progress", None), ("finished", "time_limit"),
+    ]  # fmt: skip
+    assert record.gaps() == {"kubernetes": "t10"}
+    assert record.unread_answers() == ("t16",)
+    assert record.progress(START + timedelta(days=1)) == Progress(elapsed_seconds=8 * 60, model_calls=9)
+    assert [call.error for call in record.calls] == [None] * 4 + ["ModelTimeoutError"] + [None] * 4
+    assert len(model.requests) == len(SCRIPT) + 1  # One for each move, one that failed, and none for the closing.
 
 
 if __name__ == "__main__":
-    final, _, _ = play()
-    for turn in final.turns:
+    final, _ = play()
+    for turn in final.session.turns:
         print(f"{turn.id} {turn.speaker}: {turn.text}\n")
-    for item in final.evidence:
+    for item in final.session.evidence:
         print(item.id, item.competency_id, item.turn_ids, item.superseded_by_turn, item.claim)
-    print(final.coverage())
+    print(final.session.coverage())
+    print("ended:", final.end_reason, "| unread:", final.unread_answers(), "| gaps:", final.gaps())
+    print("calls:", [call.error or "ok" for call in final.calls])

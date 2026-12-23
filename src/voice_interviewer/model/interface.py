@@ -11,6 +11,7 @@ output they name the bad fields, plus any message from the output type's own val
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
@@ -42,6 +43,10 @@ class CallMetadata:
     attempts: int
     reported_model: str | None = None
     usage: Usage = field(default_factory=Usage)
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.latency_seconds):  # JSON cannot hold it, so a saved session could not be loaded.
+            raise ValueError("latency_seconds must be a finite number")
 
 
 @dataclass(frozen=True)
