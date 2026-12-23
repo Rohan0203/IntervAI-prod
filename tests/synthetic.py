@@ -61,6 +61,7 @@ def plan(**overrides):
                 note="Entry level and eight years of experience do not fit together.",
             ),
         ),
+        "concerns": (),
     }
     return InterviewPlan(**fields | overrides)
 

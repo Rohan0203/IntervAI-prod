@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 import pytest
 from azure_stub import completion, failure, running_stub
 from pydantic import Field
+from schema_types import UNSUPPORTED
 
 from voice_interviewer.base import DomainModel, Id
 from voice_interviewer.config import load_model_settings
@@ -69,7 +70,7 @@ def make_model(request):
         def make(script):
             for reply in script:
                 answer = completion(reply) if isinstance(reply, str) else FAILURES[reply]
-                answer.delay = 1.0 if reply is ModelTimeoutError else 0.0
+                answer.delay = 3.0 if reply is ModelTimeoutError else 0.0
                 stub.answers.append(answer)
             timeout = "0.3" if ModelTimeoutError in script else "10"
             models.append(create_model(load_model_settings(stub.environ(TIMEOUT_SECONDS=timeout))))
@@ -139,6 +140,14 @@ def test_unexpected_names_and_tags_are_not_repeated_in_the_error(make_model, rep
 
     assert problem in str(caught.value)
     assert "SECRET" not in str(caught.value)
+
+
+@pytest.mark.parametrize("output_type", UNSUPPORTED)
+def test_output_type_that_azure_cannot_use_is_rejected_by_every_model(make_model, output_type):
+    model = make_model(["{}"])
+
+    with pytest.raises(TypeError, match=output_type.__name__):
+        model.generate(QUESTION, output_type)
 
 
 @pytest.mark.parametrize("error", FAILURES, ids=lambda error: error.__name__)

@@ -117,8 +117,13 @@ def parse_reply[T: str | BaseModel](text: str | None, output_type: type[T], meta
     try:
         return Reply(output_type.model_validate_json(text), metadata)
     except ValidationError as error:
-        problems = "; ".join(_describe(detail) for detail in error.errors(include_input=False))
+        problems = describe_problems(error)
     raise InvalidOutputError(f"the reply is not a valid {output_type.__name__}: {problems}", metadata)
+
+
+def describe_problems(error: ValidationError) -> str:
+    """Name each bad field and its problem without repeating the rejected values."""
+    return "; ".join(_describe(detail) for detail in error.errors(include_input=False))
 
 
 def _describe(detail: Mapping[str, Any]) -> str:

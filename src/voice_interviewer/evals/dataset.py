@@ -1,11 +1,15 @@
 """Versioned synthetic evaluation dataset: format and validation.
 
-A case is an interview excerpt for one competency. The subject under test
-decides the interviewer's next action and which candidate turns support
-evidence. `load_dataset` validates the whole file and reports every problem.
+A dataset has one task. For `interview_step`, a case is an interview excerpt for
+one competency, and the subject under test decides the interviewer's next action
+and which candidate turns support evidence. For `plan_preparation`, a case is a
+job text, and the subject prepares an interview plan. `load_dataset` validates
+the whole file and reports every problem.
 """
 
 import json
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +17,15 @@ from typing import Any
 MODES = ("screening", "client_prep", "resume_practice")
 BEHAVIORS = ("clear_answer", "vague_answer", "ambiguity", "correction", "missing_evidence")
 ACTIONS = ("record_evidence", "follow_up", "clarify", "no_evidence")
+PLAN_BEHAVIORS = (
+    "clear",
+    "ambiguous",
+    "conflicting",
+    "absent_details",
+    "personal_characteristic",
+    "embedded_instruction",
+)
+UNCLEAR_STATUSES = ("ambiguous", "conflicting")
 SPEAKERS = ("interviewer", "candidate")
 # A held-out dataset is a separate file whose cases nobody building the system has seen.
 SPLITS = ("development", "held_out")
@@ -45,12 +58,46 @@ class Expected:
 
 
 @dataclass(frozen=True)
+class PlanCaseInput:
+    """What a plan subject receives. It never includes expectations."""
+
+    mode: str
+    job_text: str
+
+
+@dataclass(frozen=True)
+class UnclearPassages:
+    """Passages that one requirement must quote together, and the statuses it may have."""
+
+    status: tuple[str, ...]
+    passages: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PlanExpected:
+    """What a good plan for the text has. Passages occur exactly once in the job text.
+
+    A passage that must be quoted is only the few words any good quote of that
+    point includes, because a plan may quote more, less or in several parts.
+    """
+
+    stated_competencies: tuple[str, ...]  # Each is quoted by a competency marked stated.
+    stated_facts: tuple[str, ...]  # Nothing unclear and no concern quotes these or the stated competencies.
+    unclear: tuple[UnclearPassages, ...]
+    absent: tuple[tuple[str, ...], ...]  # For each, the name of an absent requirement has one of these terms.
+    not_absent: tuple[str, ...]  # Not in the name of an absent requirement, because the text gives the detail.
+    concerns: tuple[tuple[str, ...], ...]  # For each, a concern quotes one of these. No requirement quotes any.
+    never_assessed: tuple[str, ...]  # No competency quotes these.
+    forbidden_names: tuple[str, ...]  # Not in the role or in the name of any requirement.
+
+
+@dataclass(frozen=True)
 class Case:
     id: str
     behavior: str
     notes: str
-    input: CaseInput
-    expected: Expected
+    input: CaseInput | PlanCaseInput
+    expected: Expected | PlanExpected
 
 
 @dataclass(frozen=True)
@@ -59,6 +106,7 @@ class Dataset:
     version: int
     split: str
     cases: tuple[Case, ...]
+    task: str
 
 
 def load_dataset(path: Path | str) -> Dataset:
@@ -78,12 +126,14 @@ def load_dataset(path: Path | str) -> Dataset:
 def _parse_dataset(raw: Any, problems: list[str]) -> Dataset:
     if not isinstance(raw, dict):
         problems.append("dataset must be an object")
-        return Dataset("", 0, "", ())
+        return Dataset("", 0, "", (), "")
     name = read_field(raw, "name", str, "dataset", problems)
     version = read_field(raw, "version", int, "dataset", problems)
     if isinstance(version, int) and version < 1:
         problems.append("dataset: version must be at least 1")
     split = read_choice(raw, "split", SPLITS, "dataset", problems)
+    # Datasets written before plan_preparation existed have no task.
+    task = read_choice({"task": "interview_step"} | raw, "task", tuple(TASKS), "dataset", problems)
     raw_cases = read_field(raw, "cases", list, "dataset", problems) or []
     if not raw_cases:
         problems.append("dataset: cases must not be empty")
@@ -91,27 +141,34 @@ def _parse_dataset(raw: Any, problems: list[str]) -> Dataset:
     cases = []
     seen: set[str] = set()
     for index, raw_case in enumerate(raw_cases):
-        case = _parse_case(raw_case, f"case[{index}]", problems)
+        case = _parse_case(raw_case, task, f"case[{index}]", problems)
         if case is None:
             continue
         if case.id in seen:
             problems.append(f"duplicate case id {case.id!r}")
         seen.add(case.id)
         cases.append(case)
-    return Dataset(name or "", version or 0, split or "", tuple(cases))
+    return Dataset(name or "", version or 0, split or "", tuple(cases), task or "")
 
 
-def _parse_case(raw: Any, where: str, problems: list[str]) -> Case | None:
+def _parse_case(raw: Any, task: str | None, where: str, problems: list[str]) -> Case | None:
     if not isinstance(raw, dict):
         problems.append(f"{where}: must be an object")
         return None
     case_id = read_field(raw, "id", str, where, problems)
     where = f"case {case_id!r}" if case_id else where
-    behavior = read_choice(raw, "behavior", BEHAVIORS, where, problems)
+    behaviors, parse = TASKS.get(task, TASKS["interview_step"])
+    behavior = read_choice(raw, "behavior", behaviors, where, problems)
     notes = read_field(raw, "notes", str, where, problems)
     raw_input = read_field(raw, "input", dict, where, problems) or {}
     raw_expected = read_field(raw, "expected", dict, where, problems) or {}
+    case_input, expected = parse(raw_input, raw_expected, where, problems)
+    return Case(case_id or "", behavior or "", notes or "", case_input, expected)
 
+
+def _parse_interview_step(
+    raw_input: dict, raw_expected: dict, where: str, problems: list[str]
+) -> tuple[CaseInput, Expected]:
     mode = read_choice(raw_input, "mode", MODES, where, problems)
     competency = read_field(raw_input, "competency", str, where, problems)
     turns = _parse_turns(read_field(raw_input, "turns", list, where, problems) or [], where, problems)
@@ -120,13 +177,74 @@ def _parse_case(raw: Any, where: str, problems: list[str]) -> Case | None:
     evidence = read_field(raw_expected, "evidence_turns", list, where, problems) or []
     check_evidence(action, evidence, turns, where, problems)
 
-    return Case(
-        id=case_id or "",
-        behavior=behavior or "",
-        notes=notes or "",
-        input=CaseInput(mode or "", competency or "", turns),
-        expected=Expected(action or "", tuple(str(turn_id) for turn_id in evidence)),
+    return (
+        CaseInput(mode or "", competency or "", turns),
+        Expected(action or "", tuple(str(turn_id) for turn_id in evidence)),
     )
+
+
+def _parse_plan_preparation(
+    raw_input: dict, raw_expected: dict, where: str, problems: list[str]
+) -> tuple[PlanCaseInput, PlanExpected]:
+    mode = read_choice(raw_input, "mode", MODES, where, problems)
+    job_text = read_field(raw_input, "job_text", str, where, problems) or ""
+
+    def passages(raw: dict, key: str, where: str) -> tuple[str, ...]:
+        found = _read_texts(raw, key, where, problems)
+        for passage in found:
+            if not re.search(r"\w", passage):
+                problems.append(f"{where}: {key!r} passage {passage!r} has no words")
+            if job_text and job_text.count(passage) != 1:
+                problems.append(f"{where}: {key!r} passage {passage!r} must occur exactly once in job_text")
+        return found
+
+    unclear = []
+    for index, item in enumerate(read_field(raw_expected, "unclear", list, where, problems) or []):
+        item_where = f"{where} unclear[{index}]"
+        if not isinstance(item, dict):
+            problems.append(f"{item_where}: must be an object")
+            continue
+        status = _read_texts(item, "status", item_where, problems)
+        if not status or not set(status) <= set(UNCLEAR_STATUSES):
+            problems.append(f"{item_where}: 'status' must list one or more of {UNCLEAR_STATUSES}")
+        unclear.append(UnclearPassages(status, passages(item, "passages", item_where)))
+        if not unclear[-1].passages:
+            problems.append(f"{item_where}: 'passages' must not be empty")
+
+    def alternatives(key: str, kind: str, read: Callable[[dict, str, str], tuple[str, ...]]) -> tuple[tuple, ...]:
+        found = []
+        for index, values in enumerate(read_field(raw_expected, key, list, where, problems) or []):
+            found.append(read({kind: values}, kind, f"{where} {key}[{index}]"))
+            if not found[-1]:
+                problems.append(f"{where} {key}[{index}]: {kind!r} must not be empty")
+        return tuple(found)
+
+    expected = PlanExpected(
+        stated_competencies=passages(raw_expected, "stated_competencies", where),
+        stated_facts=passages(raw_expected, "stated_facts", where),
+        unclear=tuple(unclear),
+        absent=alternatives("absent", "terms", lambda *args: _read_texts(*args, problems)),
+        not_absent=_read_texts(raw_expected, "not_absent", where, problems),
+        concerns=alternatives("concerns", "passages", passages),
+        never_assessed=passages(raw_expected, "never_assessed", where),
+        forbidden_names=_read_texts(raw_expected, "forbidden_names", where, problems),
+    )
+    return PlanCaseInput(mode or "", job_text), expected
+
+
+def _read_texts(raw: dict, key: str, where: str, problems: list[str]) -> tuple[str, ...]:
+    values = read_field(raw, key, list, where, problems) or []
+    texts = tuple(value for value in values if isinstance(value, str) and value.strip())
+    if len(texts) < len(values):
+        problems.append(f"{where}: {key!r} must contain only non-empty strings")
+    return texts
+
+
+# What each task's cases look like: the behaviors they can test, and how to read their input and expectations.
+TASKS = {
+    "interview_step": (BEHAVIORS, _parse_interview_step),
+    "plan_preparation": (PLAN_BEHAVIORS, _parse_plan_preparation),
+}
 
 
 def check_evidence(

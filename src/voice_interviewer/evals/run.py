@@ -1,16 +1,21 @@
 """Run a subject against an evaluation dataset.
 
 Outcomes per case:
-- pass: the output matches the expected action and evidence turns.
-- fail: the subject answered, but wrongly or with malformed output.
-- error: the subject raised or tried to exit, so the case says nothing about its quality.
+- pass: the output meets every expectation of the case.
+- fail: the subject answered, but wrongly or with malformed output. This includes
+  `InvalidOutputError`, which means the model replied with something unusable.
+- error: the subject raised anything else or tried to exit, so the case says nothing about its quality.
 
 Usage:
     python -m voice_interviewer.evals.run --dataset evals/interview-core.json \
         --subject always-follow-up [--report report.json]
+    python -m voice_interviewer.evals.run --dataset evals/plan-preparation.json --subject prepare-plan
 
-`--subject` is a built-in name or `module:function`. A subject is a callable
-taking a `CaseInput` and returning {"next_action": str, "evidence_turns": [str]}.
+`--subject` is a built-in name or `module:function`. A subject is a callable.
+For an interview_step dataset it takes a `CaseInput` and returns
+{"next_action": str, "evidence_turns": [str]}. For a plan_preparation dataset it
+takes a `PlanCaseInput` and returns an `InterviewPlan`. `prepare-plan` calls the
+configured model, which may cost money.
 Exit code: 0 all passed, 1 any failure, 2 any error, broken setup or
 unwritable report.
 """
@@ -18,18 +23,34 @@ unwritable report.
 import argparse
 import importlib
 import json
+import os
 import platform
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import cache
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from voice_interviewer.evals.dataset import ACTIONS, CaseInput, Dataset, DatasetError, Expected, load_dataset
+from voice_interviewer.config import load_model_settings
+from voice_interviewer.evals.dataset import (
+    ACTIONS,
+    CaseInput,
+    Dataset,
+    DatasetError,
+    Expected,
+    PlanCaseInput,
+    PlanExpected,
+    load_dataset,
+)
+from voice_interviewer.evals.plan_check import check_plan
+from voice_interviewer.model.interface import InvalidOutputError, TextModel, create_model
+from voice_interviewer.plan import InterviewPlan
+from voice_interviewer.planning import prepare_plan
 
-Subject = Callable[[CaseInput], Any]
+Subject = Callable[[Any], Any]
 
 
 def always_follow_up(case_input: CaseInput) -> dict:
@@ -37,7 +58,19 @@ def always_follow_up(case_input: CaseInput) -> dict:
     return {"next_action": "follow_up", "evidence_turns": []}
 
 
-BUILTIN_SUBJECTS: dict[str, Subject] = {"always-follow-up": always_follow_up}
+@cache
+def _configured_model() -> TextModel:
+    return create_model(load_model_settings(os.environ))
+
+
+def prepare_plan_with_configured_model(case_input: PlanCaseInput) -> InterviewPlan:
+    return prepare_plan(case_input.job_text, case_input.mode, _configured_model()).plan
+
+
+BUILTIN_SUBJECTS: dict[str, Subject] = {
+    "always-follow-up": always_follow_up,
+    "prepare-plan": prepare_plan_with_configured_model,
+}
 
 
 class SubjectError(ValueError):
@@ -65,10 +98,13 @@ def run(dataset: Dataset, subject: Subject, subject_name: str) -> Report:
     for case in dataset.cases:
         try:
             output = subject(case.input)
+        except InvalidOutputError as error:
+            reasons = [f"{type(error).__name__}: {error}"]
         except (Exception, SystemExit) as error:  # Any subject failure is recorded, never hidden.
             results.append(CaseResult(case.id, case.behavior, "error", [f"{type(error).__name__}: {error}"]))
             continue
-        reasons = check(case.expected, output)
+        else:
+            reasons = check(case.expected, output)
         results.append(CaseResult(case.id, case.behavior, "fail" if reasons else "pass", reasons))
 
     counts = {outcome: sum(r.outcome == outcome for r in results) for outcome in ("pass", "fail", "error")}
@@ -85,8 +121,10 @@ def run(dataset: Dataset, subject: Subject, subject_name: str) -> Report:
     return Report(metadata, counts, results)
 
 
-def check(expected: Expected, output: Any) -> list[str]:
+def check(expected: Expected | PlanExpected, output: Any) -> list[str]:
     """Return the reasons the output does not match; empty means it passes."""
+    if isinstance(expected, PlanExpected):
+        return check_plan(expected, output)
     if not isinstance(output, dict):
         return ["output must be an object"]
     action = output.get("next_action")

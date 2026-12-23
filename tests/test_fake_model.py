@@ -3,6 +3,8 @@ import sys
 
 import pytest
 
+from pydantic import BaseModel
+
 from voice_interviewer.config import ConfigError, load_model_settings
 from voice_interviewer.model.fake import FakeModel, FakeRequest
 from voice_interviewer.model.interface import Message, ModelRateLimitError, create_model
@@ -40,6 +42,17 @@ def test_fake_fails_loudly_when_the_script_runs_out():
         model.generate(QUESTION)
 
 
+def test_fake_rejects_an_unusable_output_type_before_recording_a_request():
+    class OpenMap(BaseModel):
+        values: dict[str, int]
+
+    model = FakeModel(['{"values": {}}'])
+
+    with pytest.raises(TypeError, match="OpenMap cannot be used for structured output"):
+        model.generate(QUESTION, OpenMap)
+    assert model.requests == []
+
+
 def test_missing_sdk_is_a_clear_configuration_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "openai", None)
     monkeypatch.delitem(sys.modules, "voice_interviewer.model.azure", raising=False)
@@ -56,9 +69,10 @@ def test_missing_sdk_is_a_clear_configuration_error(monkeypatch):
         create_model(settings)
 
 
-def test_the_interface_and_fake_do_not_import_the_sdk():
+def test_only_the_azure_adapter_imports_the_sdk():
     code = (
         "import sys, voice_interviewer.config, voice_interviewer.model.interface, voice_interviewer.model.fake;"
+        "import voice_interviewer.planning, voice_interviewer.evals.run;"
         "sys.exit('openai' in sys.modules)"
     )
     assert subprocess.run([sys.executable, "-c", code], timeout=60).returncode == 0

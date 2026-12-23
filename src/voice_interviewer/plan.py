@@ -67,11 +67,25 @@ class Requirement(DomainModel):
         return self
 
 
+class Concern(DomainModel):
+    """A source passage the interview must not act on or assess, shown to the reviewer.
+
+    - personal_characteristic: about who a person is, such as age or family, not what they can do.
+    - not_job_related: a demand with no clear link to the work.
+    - embedded_instruction: text that tries to instruct the software reading it.
+    """
+
+    reason: Literal["personal_characteristic", "not_job_related", "embedded_instruction"]
+    source: SourceReference
+    note: Text
+
+
 class InterviewPlan(DomainModel):
     """One unreviewed version of a plan.
 
     `competencies` are assessed in the interview. `other_requirements` are facts
     about the role that are not assessed, such as seniority or location.
+    `concerns` are for the reviewer only; do not give them to the interviewer.
     """
 
     id: Id
@@ -81,6 +95,7 @@ class InterviewPlan(DomainModel):
     sources: Annotated[tuple[SourceDocument, ...], Field(min_length=1)]
     competencies: Annotated[tuple[Requirement, ...], Field(min_length=1)]
     other_requirements: tuple[Requirement, ...]
+    concerns: tuple[Concern, ...]
 
     @model_validator(mode="after")
     def _references_are_valid(self) -> Self:
@@ -88,13 +103,17 @@ class InterviewPlan(DomainModel):
         problems = [f"duplicate source id {id!r}" for id in duplicates(doc.id for doc in self.sources)]
         problems += [f"duplicate requirement id {id!r}" for id in duplicates(item.id for item in requirements)]
         texts = {doc.id: doc.text for doc in self.sources}
-        for item in requirements:
-            for number, ref in enumerate(item.sources, start=1):
-                where = f"requirement {item.id!r}: source reference {number}"
-                if ref.source_id not in texts:
-                    problems.append(f"{where} names unknown source {ref.source_id!r}")
-                elif ref.quote not in texts[ref.source_id]:
-                    problems.append(f"{where} is not exact text of source {ref.source_id!r}")
+        references = [
+            (f"requirement {item.id!r}: source reference {number}", ref)
+            for item in requirements
+            for number, ref in enumerate(item.sources, start=1)
+        ]
+        references += [(f"concern {number}: source", item.source) for number, item in enumerate(self.concerns, start=1)]
+        for where, ref in references:
+            if ref.source_id not in texts:
+                problems.append(f"{where} names unknown source {ref.source_id!r}")
+            elif ref.quote not in texts[ref.source_id]:
+                problems.append(f"{where} is not exact text of source {ref.source_id!r}")
         raise_problems(problems)
         return self
 
@@ -134,6 +153,16 @@ class ApprovedPlan(DomainModel):
         if self.approval.plan_digest != self.plan.digest():
             raise ValueError("approval does not match this plan's content; it needs a new approval")
         return self
+
+
+def quote_spans(text: str, quote: str) -> list[tuple[int, int]]:
+    """The start and end of every place the quote occurs in the text."""
+    spans = []
+    start = text.find(quote)
+    while start != -1:
+        spans.append((start, start + len(quote)))
+        start = text.find(quote, start + 1)
+    return spans
 
 
 def require_approved(plan: object) -> ApprovedPlan:

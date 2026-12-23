@@ -8,6 +8,7 @@ from synthetic import APPROVED_AT, JOB_TEXT, approved_plan, plan, quote, require
 from voice_interviewer.evals.dataset import MODES
 from voice_interviewer.plan import (
     ApprovedPlan,
+    Concern,
     InterviewPlan,
     PlanNotApprovedError,
     SourceDocument,
@@ -247,3 +248,15 @@ def test_json_schema_is_available_and_requires_every_field():
 
     assert set(schema["required"]) == set(schema["properties"])
     assert schema["additionalProperties"] is False
+
+
+def test_a_concern_must_quote_a_source_exactly_and_is_part_of_the_approved_content():
+    concern = Concern(reason="not_job_related", source=quote("invented firm"), note="Synthetic.")
+
+    assert plan(concerns=(concern,)).digest() != plan().digest()
+    for source, problem in (
+        (quote("Invented firm"), "concern 1: source is not exact text of source 'jd'"),
+        (quote("invented firm", "other"), "concern 1: source names unknown source 'other'"),
+    ):
+        with pytest.raises(ValidationError, match=problem):
+            plan(concerns=(concern.model_copy(update={"source": source}),))

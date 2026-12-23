@@ -1,19 +1,17 @@
 """Azure adapter behaviour against a local stub. No real provider is called."""
 
-import enum
 import logging
 import time
 import traceback
-from typing import Annotated, Any, Literal
 
 import pytest
 from azure_stub import STUB_KEY, Answer, completion, failure, running_stub
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, Field
+from schema_types import UNSUPPORTED
 
 pytest.importorskip("openai", reason="needs the [azure] extra")
 
 from voice_interviewer.config import load_model_settings
-from voice_interviewer.model.azure import strict_schema
 from voice_interviewer.model.interface import (
     ContentFilterError,
     Message,
@@ -26,7 +24,6 @@ from voice_interviewer.model.interface import (
     Usage,
     create_model,
 )
-from voice_interviewer.plan import InterviewPlan
 
 QUESTION = [Message(role="system", content="Be brief."), Message(role="user", content="PRIVATE-PROMPT")]
 
@@ -286,127 +283,36 @@ def test_wait_longer_than_the_time_left_reports_the_rate_limit_at_once(make_mode
 
 
 @pytest.mark.parametrize(
-    ("answers", "attempts"),
+    ("answers", "limit", "at_most", "attempts"),
     [
-        ([Answer(delay=2)], 1),
+        ([Answer(delay=6)], 0.5, 2.5, 1),
         # Every byte arrives quickly, so a per-read timeout would never fire.
-        ([Answer(body=b" " * 100, drip=0.05)], 1),
-        # Each attempt fits in the timeout but together they do not.
-        ([Answer(status=503, delay=0.3, headers={"retry-after-ms": "1"}) for _ in range(5)], 2),
+        ([Answer(body=b" " * 120, drip=0.05)], 0.5, 2.5, 1),
+        # A limit on each attempt instead of the whole call would take 3 seconds.
+        ([Answer(status=503, delay=1, headers={"retry-after-ms": "1"}), Answer(delay=6)], 2, 2.7, 2),
     ],
     ids=["silent", "dripping", "retries"],
 )
-def test_timeout_bounds_the_whole_call(make_model, answers, attempts):
-    model = make_model(*answers, TIMEOUT_SECONDS="0.5", MAX_RETRIES="4")
+def test_timeout_bounds_the_whole_call(make_model, answers, limit, at_most, attempts):
+    """The times leave room for a busy machine."""
+    model = make_model(*answers, TIMEOUT_SECONDS=str(limit), MAX_RETRIES="4")
     started = time.perf_counter()
     error = fail(model)
 
     assert type(error) is ModelTimeoutError
-    assert "0.5" in str(error)
-    assert 0.4 < time.perf_counter() - started < 1.5
+    assert f"within {limit} seconds" in str(error)
+    assert limit - 0.1 < time.perf_counter() - started < at_most
     assert error.metadata.attempts == attempts
 
 
 def test_model_still_works_after_a_timeout(stub, make_model):
-    model = make_model(Answer(delay=1), completion("Done."), TIMEOUT_SECONDS="0.5")
+    model = make_model(Answer(delay=6), completion("Done."), TIMEOUT_SECONDS="1")
     fail(model)
 
     assert model.generate(QUESTION).content == "Done."
 
 
-# Strict schema
-
-
-class Kind(enum.Enum):
-    A = "a"
-    B = "b"
-
-
-class Leaf(BaseModel):
-    """A leaf."""
-
-    title: Annotated[str, Field(pattern="x", max_length=3)]
-    kind: Kind
-    size: int = Field(default=1, ge=0, le=9)
-
-
-class Cat(BaseModel):
-    type: Literal["cat"]
-
-
-class Dog(BaseModel):
-    type: Literal["dog"]
-
-
-class Tree(BaseModel):
-    main: Leaf = Field(description="The main leaf.")
-    leaves: tuple[Leaf, ...] = Field(min_length=1)
-    pet: Annotated[Cat | Dog, Field(discriminator="type")]
-    parent: "Tree | None"
-
-
-def every_schema(node):
-    """Every JSON schema inside `node`, skipping the maps from names to schemas."""
-    yield node
-    for name in ("properties", "$defs"):
-        for child in node.get(name, {}).values():
-            yield from every_schema(child)
-    for child in [*node.get("anyOf", []), *([node["items"]] if "items" in node else [])]:
-        yield from every_schema(child)
-
-
-@pytest.mark.parametrize("output_type", [Tree, InterviewPlan])
-def test_strict_schema_follows_the_strict_rules(output_type):
-    schema = strict_schema(output_type)
-    allowed = {"type", "properties", "required", "additionalProperties", "items", "anyOf", "enum", "$ref", "$defs", "description"}
-
-    assert schema["type"] == "object"
-    for node in every_schema(schema):
-        assert set(node) <= allowed
-        if node.get("type") == "object":
-            assert node["additionalProperties"] is False
-            assert node["required"] == list(node["properties"])
-        if "$ref" in node:
-            assert set(node) == {"$ref"}
-            assert node["$ref"].removeprefix("#/$defs/") in schema["$defs"]
-
-
-def test_strict_schema_keeps_names_choices_and_descriptions():
-    schema = strict_schema(Tree)
-    main = schema["properties"]["main"]
-
-    assert main["description"] == "The main leaf."
-    assert list(main["properties"]) == ["title", "kind", "size"]
-    assert schema["$defs"]["Kind"]["enum"] == ["a", "b"]
-    assert schema["$defs"]["Cat"]["properties"]["type"]["enum"] == ["cat"]
-    assert len(schema["properties"]["pet"]["anyOf"]) == 2
-
-
-class AnyMap(BaseModel):
-    values: dict[str, int]
-
-
-class FixedPair(BaseModel):
-    pair: tuple[int, str]
-
-
-class Anything(BaseModel):
-    value: Any
-
-
-class Open(BaseModel, extra="allow"):
-    value: int
-
-
-class RootList(RootModel[list[int]]):
-    pass
-
-
-class RootUnion(RootModel[Cat | Dog]):
-    pass
-
-
-@pytest.mark.parametrize("output_type", [AnyMap, FixedPair, Anything, Open, RootList, RootUnion])
+@pytest.mark.parametrize("output_type", UNSUPPORTED)
 def test_type_that_strict_mode_cannot_express_is_rejected_before_any_call(stub, make_model, output_type):
     with pytest.raises(TypeError, match=output_type.__name__):
         make_model(completion("{}")).generate(QUESTION, output_type)

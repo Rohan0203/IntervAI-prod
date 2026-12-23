@@ -350,7 +350,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        return args.run(args, load_dataset(args.dataset))
+        dataset = load_dataset(args.dataset)
+        if dataset.task != "interview_step":
+            raise LabelError(f"labelling supports interview_step datasets only, not {dataset.task}")
+        return args.run(args, dataset)
     except (DatasetError, LabelError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

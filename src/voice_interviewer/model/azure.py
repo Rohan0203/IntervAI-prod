@@ -33,6 +33,7 @@ from voice_interviewer.model.interface import (
     Usage,
     parse_reply,
 )
+from voice_interviewer.model.schema import strict_schema
 
 FILTER_CODES = {"content_filter", "ResponsibleAIPolicyViolation"}
 
@@ -223,43 +224,3 @@ def _read_usage(usage: Any) -> Usage:
         cached_tokens=count("prompt_tokens_details", "cached_tokens"),
         reasoning_tokens=count("completion_tokens_details", "reasoning_tokens"),
     )
-
-
-def strict_schema(output_type: type[BaseModel]) -> dict[str, Any]:
-    """The JSON schema of a pydantic model, reduced to what strict structured output accepts.
-
-    Limits such as lengths, patterns and ranges are dropped; `parse_reply` still
-    enforces them. A type whose shape cannot be expressed raises TypeError.
-    """
-    unsupported = TypeError(f"{output_type.__name__} cannot be used for structured output: unsupported shape")
-    root = output_type.model_json_schema()
-    definitions = root.get("$defs", {})
-
-    def convert(node: dict[str, Any]) -> dict[str, Any]:
-        described = {"description": node["description"]} if "description" in node else {}
-        if "$ref" in node:
-            if not described and node is not root:
-                return {"$ref": node["$ref"]}
-            # Strict mode allows nothing beside $ref, so put the definition here.
-            return convert(definitions[node["$ref"].removeprefix("#/$defs/")] | described)
-        if options := node.get("anyOf") or node.get("oneOf"):
-            return {"anyOf": [convert(option) for option in options]} | described
-        if "const" in node:
-            node = node | {"enum": [node["const"]]}
-        kind = node.get("type")
-        result = {key: node[key] for key in ("type", "enum") if key in node} | described
-        if kind == "object" and node.get("additionalProperties", False) is False:
-            properties = {name: convert(child) for name, child in node.get("properties", {}).items()}
-            return result | {"properties": properties, "required": list(properties), "additionalProperties": False}
-        if kind == "array" and "items" in node:
-            return result | {"items": convert(node["items"])}
-        if kind in ("string", "integer", "number", "boolean", "null") or "enum" in node:
-            return result
-        raise unsupported
-
-    schema = convert(root)
-    if schema.get("type") != "object":
-        raise unsupported
-    if definitions:
-        schema["$defs"] = {name: convert(definition) for name, definition in definitions.items()}
-    return schema
