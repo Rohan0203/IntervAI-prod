@@ -7,7 +7,7 @@ name = "voice-interviewer"
 version = "0.0.1"
 description = "Adaptive voice interviewer with evidence-linked drafts for human review."
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["pydantic==2.14.4"]
 
 [project.optional-dependencies]
 dev = ["pytest==9.2.0"]

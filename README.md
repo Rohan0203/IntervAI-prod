@@ -4,7 +4,7 @@ An AI interviewer that runs an adaptive interview from an approved plan and prod
 
 Planned modes: applicant screening, client-interview preparation and resume practice. Scores are unvalidated drafts until the evaluation work is done.
 
-**Status:** project skeleton (V0-02), evaluation harness (V0-03) and human labelling workflow (V0-04). No person has labelled any case yet. It has no interview logic, model or speech provider, service or UI yet.
+**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04) and the plan and session data models (V1-01). No person has labelled any case yet. It has no interview logic, model or speech provider, service or UI yet.
 
 ## Setup
 
@@ -54,6 +54,25 @@ The coordinator runs these, not the reviewers, because they need the dataset fil
 
 `compare` reports agreement and lists disagreements. `resolve` shows where the final labels differ from the dataset. Exit codes: 0 nothing left to do, 1 disagreements or differences remain, 2 invalid input or unwritable output.
 
+## Plan and session models
+
+```python
+from datetime import UTC, datetime
+from voice_interviewer.plan import InterviewPlan, require_approved
+
+plan = InterviewPlan.model_validate_json(data)      # str or bytes; raises pydantic.ValidationError
+approved = plan.approve(approved_by="reviewer-1", approved_at=datetime.now(UTC))
+require_approved(approved)                          # raises PlanNotApprovedError for anything unapproved
+next_version = approved.plan.revise(role="Platform engineer")  # version + 1, unreviewed
+```
+
+- An `InterviewPlan` is always unreviewed. Approval gives an `ApprovedPlan`, which is valid only for that exact content.
+- Each requirement is `stated`, `ambiguous`, `conflicting` or `absent`, and its quotes must be exact text of a supplied source.
+- A `Session` needs an `ApprovedPlan`. Its evidence must cite candidate turns in the same session. A corrected claim stays, marked with the turn that superseded it.
+- `Session.coverage()` gives `not_assessed`, `asked_no_evidence` or `evidence_found` for each competency. There is no score.
+- Models are immutable. Use `model_copy(update=...)` to change one; the result is validated.
+- Log `str(error)`, not `error.errors()`, which includes the rejected values.
+
 ## Configuration
 
 Settings come from environment variables; see [.env.example](.env.example). Unknown values cause an error instead of falling back silently. Secrets never go in this repository or in `.env` files.
@@ -63,6 +82,9 @@ Settings come from environment variables; see [.env.example](.env.example). Unkn
 ```text
 src/voice_interviewer/   application package
   config.py              settings loading and validation
+  base.py                shared validation rules for the domain models
+  plan.py                interview plan, source references and approval
+  session.py             transcript, evidence and coverage
   evals/dataset.py       evaluation dataset format and validation
   evals/run.py           evaluation runner and command line
   evals/labels.py        labelling sheets, reviewer agreement and adjudication
