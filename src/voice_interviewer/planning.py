@@ -186,7 +186,7 @@ def render_plan(plan: InterviewPlan) -> str:
     lines = [
         "INTERVIEW PLAN FOR REVIEW - NOT APPROVED",
         f"Plan: {plan.id}, version {plan.version}, mode {plan.mode}",
-        f"Role: {_line(plan.role)}",
+        f"Role: {one_line(plan.role)}",
     ]
     if not any(plan.role.casefold() in doc.text.casefold() for doc in plan.sources):
         lines.append("  ! The source does not use these words for the role.")
@@ -194,12 +194,12 @@ def render_plan(plan: InterviewPlan) -> str:
     lines += ["", f"CHECK THESE FIRST: {len(unclear) + len(plan.concerns)}"]
     for item in unclear:
         kind = "to be assessed" if item in plan.competencies else "not assessed"
-        lines += [f"! {item.status.upper()}: {_line(item.name)} ({item.id}, {kind})", *_details(item)]
+        lines += [f"! {item.status.upper()}: {one_line(item.name)} ({item.id}, {kind})", *_details(item)]
     for concern in plan.concerns:
         lines += [
             f"! CONCERN, {concern.reason.replace('_', ' ')} (not assessed)",
-            f"    Note: {_line(concern.note)}",
-            f'    Quote: "{_line(concern.source.quote)}"',
+            f"    Note: {one_line(concern.note)}",
+            f'    Quote: "{one_line(concern.source.quote)}"',
         ]
         if users := [item.id for item in requirements if _shares_text(plan, item, concern.source)]:
             lines.append(f"    WARNING: some of this text is also used for {', '.join(users)}")
@@ -211,18 +211,18 @@ def render_plan(plan: InterviewPlan) -> str:
         lines += ["", f"{title}: {len(items)}"]
         for item in items:
             if item.status == "stated":
-                lines += [f"- {_line(item.name)} ({item.id}, stated)", *_details(item)]
+                lines += [f"- {one_line(item.name)} ({item.id}, stated)", *_details(item)]
             else:
-                lines.append(f"- {_line(item.name)} ({item.id}, {item.status.upper()}, see above)")
+                lines.append(f"- {one_line(item.name)} ({item.id}, {item.status.upper()}, see above)")
 
     unquoted = [line for doc in plan.sources for line in _unquoted_lines(plan, doc)]
-    lines += ["", f"SOURCE LINES THE PLAN DOES NOT QUOTE: {len(unquoted)}", *(f"- {_line(line)}" for line in unquoted)]
+    lines += ["", f"SOURCE LINES THE PLAN DOES NOT QUOTE: {len(unquoted)}", *(f"- {one_line(line)}" for line in unquoted)]
     return "\n".join(lines)
 
 
 def _details(item: Requirement) -> list[str]:
-    note = [f"    Note: {_line(item.note)}"] if item.note else []
-    return note + [f'    Quote: "{_line(ref.quote)}"' for ref in item.sources]
+    note = [f"    Note: {one_line(item.note)}"] if item.note else []
+    return note + [f'    Quote: "{one_line(ref.quote)}"' for ref in item.sources]
 
 
 def _shares_text(plan: InterviewPlan, item: Requirement, flagged: SourceReference) -> bool:
@@ -267,7 +267,8 @@ _IGNORABLE = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\ufe0
 _EMPTY = re.compile(r"\b(BLANK|FILLER|SPACE|NULL NOTEHEAD)\b")
 
 
-def _line(text: str) -> str:
+def one_line(text: str) -> str:
+    """Untrusted text for a review page: on one line, with every character that leaves no mark shown as a code."""
     return "".join(char if _is_visible(char) else char.encode("unicode_escape").decode() for char in text)
 
 

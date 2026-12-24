@@ -13,3 +13,4 @@ dist/
 
 # Local evaluation reports
 report.json
+*-report.json

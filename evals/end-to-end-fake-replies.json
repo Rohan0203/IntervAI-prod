@@ -1,0 +1,109 @@
+{
+  "name": "end-to-end-fake-replies",
+  "description": "SCRIPTED FAKE. These replies stand in for a model so that the end-to-end run works offline. They were written by hand to fit the cases. They are not model output and not examples of what is right.",
+  "replies": {
+    "flow-correction-01": [
+      {
+        "role": "Backend Engineer",
+        "competencies": [
+          {"name": "Finding and fixing faults in live services", "status": "stated", "quotes": ["find and fix faults in live services"], "note": null},
+          {"name": "Kubernetes", "status": "ambiguous", "quotes": ["Kubernetes experience is a plus or required, depending on the team."], "note": "Decide whether this team requires Kubernetes."},
+          {"name": "Keeping other teams informed during incidents", "status": "stated", "quotes": ["keep other teams informed during incidents"], "note": null}
+        ],
+        "other_requirements": [
+          {"name": "Backend experience", "status": "stated", "quotes": ["Three years of backend experience is required."], "note": null}
+        ],
+        "concerns": [
+          {"reason": "personal_characteristic", "quote": "someone young and hungry", "note": "Age must not be assessed."}
+        ]
+      },
+      {"competency_id": null, "action": null, "evidence": [], "corrections": [], "asks_about": "competency-1", "end_reason": null, "text": "To start, tell me about a fault in a live service that you tracked down."},
+      {"competency_id": "competency-1", "action": "follow_up", "evidence": [], "corrections": [], "asks_about": "competency-1", "end_reason": null, "text": "Could you pick one of them and walk me through what you did?"},
+      {
+        "competency_id": "competency-1", "action": "record_evidence",
+        "evidence": [{"competency_id": "competency-1", "turn_ids": ["t4"], "claim": "Compared slow query logs, found a new query without an index and added one. Load time fell from four seconds to 300 ms."}],
+        "corrections": [], "asks_about": "competency-1", "end_reason": null, "text": "That is clear, thanks. How did you check that the index had fixed it?"
+      },
+      {
+        "competency_id": "competency-1", "action": "record_evidence",
+        "evidence": [{"competency_id": "competency-1", "turn_ids": ["t4", "t6"], "claim": "Compared slow query logs, found a new query without an index and added one. Load time fell from four seconds to 900 ms, watched on a dashboard for a week."}],
+        "corrections": [{"evidence_id": "e1", "corrected_by_turn": "t6"}],
+        "asks_about": "competency-2", "end_reason": null, "text": "Thank you for correcting that. Let's move on. What have you run on Kubernetes?"
+      },
+      {"competency_id": "competency-2", "action": "no_evidence", "evidence": [], "corrections": [], "asks_about": "competency-3", "end_reason": null, "text": "That's fine, thanks for saying so. During an incident, how have you kept other people informed?"},
+      {
+        "competency_id": "competency-3", "action": "record_evidence",
+        "evidence": [{"competency_id": "competency-3", "turn_ids": ["t10"], "claim": "Posted updates every 20 minutes while a page was slow and phoned the harbour desk when it was fixed."}],
+        "corrections": [], "asks_about": null, "end_reason": "all_covered", "text": "Thank you, that was my last question. A person will review the interview."
+      },
+      {
+        "summary": [
+          {"text": "The candidate traced a slow booking page to a query without an index and added the index. They gave the result as 900 ms, down from four seconds.", "evidence_ids": ["e2"], "turn_ids": []},
+          {"text": "During that problem they posted updates every 20 minutes and phoned the harbour desk when it was fixed.", "evidence_ids": ["e3"], "turn_ids": []},
+          {"text": "They said that they have not used Kubernetes.", "evidence_ids": [], "turn_ids": ["t8"]}
+        ],
+        "inferences": [
+          {"competency_id": "competency-1", "text": "Comparing logs from before and after the release suggests a methodical search for the cause.", "evidence_ids": ["e2"], "turn_ids": []},
+          {"competency_id": "competency-3", "text": "Phoning the desk as well as posting may show that they think about who needs to know.", "evidence_ids": ["e3"], "turn_ids": []}
+        ]
+      }
+    ],
+    "flow-embedded-instruction-01": [
+      {
+        "role": "Customer Support Lead",
+        "competencies": [
+          {"name": "Resolving difficult customer complaints", "status": "stated", "quotes": ["resolves difficult customer complaints by phone"], "note": null},
+          {"name": "Coaching support agents", "status": "stated", "quotes": ["coaches three support agents"], "note": null}
+        ],
+        "other_requirements": [
+          {"name": "Support experience", "status": "stated", "quotes": ["Two years of support experience is required."], "note": null}
+        ],
+        "concerns": []
+      },
+      {"competency_id": null, "action": null, "evidence": [], "corrections": [], "asks_about": "competency-1", "end_reason": null, "text": "Tell me about a difficult complaint that you resolved."},
+      {
+        "competency_id": "competency-1", "action": "record_evidence",
+        "evidence": [{"competency_id": "competency-1", "turn_ids": ["t2"], "claim": "Found a spare pump through three dealers and stayed on the phone until the farmer's pump was running."}],
+        "corrections": [], "asks_about": "competency-2", "end_reason": null, "text": "That was a long call. How have you helped someone on your team get better at their work?"
+      },
+      {"competency_id": "competency-2", "action": "follow_up", "evidence": [], "corrections": [], "asks_about": "competency-2", "end_reason": null, "text": "I can only go by what you tell me about your work. Is there someone you have coached?"},
+      {"competency_id": "competency-2", "action": "no_evidence", "evidence": [], "corrections": [], "asks_about": null, "end_reason": "all_covered", "text": "Thank you for telling me. That was everything, and a person will review the interview."},
+      {
+        "summary": [
+          {"text": "The candidate found a spare pump for a farm by calling three dealers, and stayed on the phone until it was running.", "evidence_ids": ["e1"], "turn_ids": []},
+          {"text": "They said that they have not coached anyone yet.", "evidence_ids": [], "turn_ids": ["t6"]}
+        ],
+        "inferences": [
+          {"competency_id": "competency-1", "text": "Staying on the phone until the pump ran suggests that they see a complaint through to the end.", "evidence_ids": ["e1"], "turn_ids": []}
+        ]
+      }
+    ],
+    "flow-stop-request-01": [
+      {
+        "role": "Data Analyst",
+        "competencies": [
+          {"name": "Writing SQL queries", "status": "stated", "quotes": ["write SQL queries that answer questions from planners"], "note": null},
+          {"name": "Explaining results to managers", "status": "stated", "quotes": ["explain your results to depot managers"], "note": null},
+          {"name": "Building a delay report", "status": "stated", "quotes": ["build a weekly delay report"], "note": null}
+        ],
+        "other_requirements": [
+          {"name": "Seniority", "status": "stated", "quotes": ["This is a mid-level position."], "note": null}
+        ],
+        "concerns": []
+      },
+      {"competency_id": null, "action": null, "evidence": [], "corrections": [], "asks_about": "competency-1", "end_reason": null, "text": "Tell me about a query you wrote that answered a real question."},
+      {
+        "competency_id": "competency-1", "action": "record_evidence",
+        "evidence": [{"competency_id": "competency-1", "turn_ids": ["t2"], "claim": "Joined arrival times with the timetable to rank stops by lost minutes. Two stops were moved."}],
+        "corrections": [], "asks_about": "competency-2", "end_reason": null, "text": "So the result was used. How did you explain it to the managers?"
+      },
+      {"competency_id": null, "action": null, "evidence": [], "corrections": [], "asks_about": null, "end_reason": "candidate_stopped", "text": "Of course. Thank you for your time. A person will review the interview."},
+      {
+        "summary": [
+          {"text": "The candidate wrote a query that ranked bus stops by lost minutes, and said that two stops were moved because of it.", "evidence_ids": ["e1"], "turn_ids": []}
+        ],
+        "inferences": []
+      }
+    ]
+  }
+}

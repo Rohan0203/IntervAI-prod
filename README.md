@@ -4,7 +4,7 @@ An AI interviewer that runs an adaptive interview from an approved plan and prod
 
 Planned modes: applicant screening, client-interview preparation and resume practice. Scores are unvalidated drafts until the evaluation work is done.
 
-**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02), the text interviewer's next move (V1-04) and the session store (V1-05). Sessions are kept in memory only and are lost when the process ends. Plan preparation and the interviewer have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no durable storage, sign-in, command to hold an interview, speech provider, service or UI yet.
+**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02), the text interviewer's next move (V1-04), the session store (V1-05), and the draft report with an end-to-end run (V1-06). Sessions are kept in memory only and are lost when the process ends. Plan preparation, the interviewer and the draft have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no durable storage, sign-in, command to hold an interview, speech provider, service or UI yet.
 
 ## Setup
 
@@ -66,6 +66,36 @@ python -m voice_interviewer.evals.run --dataset evals/interview-moves.json --sub
 - **No check judges the words.** `--show-output` prints what the interviewer said and, under `READ FOR`, what a person should look for. A move can pass and still say something it should not.
 - An AI wrote the expectations, and no person has reviewed them yet. No real model has been run on them yet.
 - Reports leave out what was said. `--show-output` prints it to the console only.
+
+### Evaluate the draft
+
+This calls the configured model once for each of the 12 cases and may cost money. Set it up first, as in [Check a real deployment](#check-a-real-deployment).
+
+```powershell
+python -m voice_interviewer.evals.run --dataset evals/interview-drafts.json --subject draft-writer --show-output --report report.json
+```
+
+- Each case in [evals/interview-drafts.json](evals/interview-drafts.json) is a synthetic interview that has ended. The behaviors include corrections, withdrawn claims, gaps, missing and unread answers, unclear ownership, instructions hidden in an answer, and personal characteristics.
+- The checks look at what the summary and inferences cite, and at a few phrases that show a specific mistake, such as "they lack". Some phrases count only in a statement that cites a certain answer. **The checks cannot tell what a sentence means**, so the same mistake in other words passes. A person has to read the output with `READ FOR` and `! CHECK`.
+- An AI wrote the expectations, and no person has reviewed them yet. No real model has been run on them yet.
+
+### Run everything from job text to draft
+
+This works offline. Every model reply comes from a script, and the output says so.
+
+```powershell
+python -m voice_interviewer.evals.end_to_end --dataset evals/end-to-end.json --fake-replies evals/end-to-end-fake-replies.json --show-output --report report.json
+```
+
+To run the same cases with the configured model, replace `--fake-replies ...` with `--configured-model`. This may cost money: up to 40 calls for each of the 3 interviews, and one each for its plan and draft.
+
+- Each case has a job text and a scripted candidate who answers by topic, so any interviewer can hold the interview.
+- **No person approves these plans.** The approval names an `AUTOMATED APPROVER`, which the draft and the report repeat. Never use `approve_automatically` for a real interview.
+- The report has the result of each stage (plan, approval, interview, draft, checks) for each case and in total, with errors, failed calls and prompt versions. It leaves out what was said. `--show-output` prints the plan, conversation and draft to the console.
+- `--include-text` adds the same text to the report, so a person can read it later. Treat that file like a transcript, and do not commit or share it.
+- A stage is `fail` if the model's output was unusable or wrong, and `error` if the call or the code failed. If the interview breaks off, the draft is still made from what was recorded.
+- Exit codes are the same as for `evals.run`.
+- With scripted replies, a pass shows that the parts work together. It says nothing about a model.
 
 ### Label cases
 
@@ -148,6 +178,27 @@ record.history             # each status, with its time and end reason
 - A competency that is `asked_no_evidence` and not in `gaps()` was not answered, or got an answer that settled nothing. A gap is the interviewer's reading, not a finding.
 - `calls` holds nothing that was sent or said.
 - The plan, turns, evidence and calls already recorded cannot be replaced. Evidence can only be marked as corrected, once.
+
+## Write the draft
+
+```python
+from voice_interviewer.draft import prepare_draft, render_draft
+
+draft = prepare_draft(record, model)  # record is a SessionRecord that has ended; one model call
+print(render_draft(draft))            # the text a person reviews
+draft.analysis                        # Analysis, or NoAnalysis with the reason
+```
+
+- **Code assembles the facts** from the record: coverage, evidence with the candidate's exact words, corrected or withdrawn claims, gaps, answers that were never read, how the interview ended, and what the plan left unclear. The claims themselves were worded by the model that held the interview.
+- **The model adds only** a short summary and some inferences. Each must cite current evidence or the candidate's answers, and an inference must cite current evidence for its competency. One citation that is invented, withdrawn or of an unread answer rejects the whole analysis.
+- **A valid citation does not show that the text is true.** A person must compare each claim, summary point and inference with the candidate's words. The draft says so.
+- If the call fails or its reply is rejected, the draft has all the facts and says `NO AI SUMMARY AND NO INFERENCES` with the reason. Call `prepare_draft` again to try again. If no answer was read, no model is called.
+- The draft starts with `CHECK THESE FIRST`: marked items, a missing summary, a last question without an answer, answers that were not read and what the plan left unclear.
+- `! CHECK` marks what code can doubt, such as a citation of a corrected answer or a word about the person. No mark does not mean that an item is right.
+- There is no score or recommendation. A sentence that is plainly a decision or rating about the candidate, such as "We should hire them", rejects the analysis. Wording that could also be about the work, such as "a good candidate for partitioning", is kept and marked. Other wordings get through unmarked.
+- A gap is something unknown, not a finding. The plan's concerns are left out, because they are not about the candidate.
+- An interview that has not ended raises `SessionStateError`.
+- The draft contains what the candidate said. Treat it like the transcript.
 
 ## The interviewer's next move
 
@@ -254,6 +305,7 @@ src/voice_interviewer/   application package
   record.py              what is kept about a session, its lifecycle and what may change
   store.py               session store interface and the in-memory store
   conduct.py             create a session, take a step, close and resume
+  draft.py               the draft report: facts, checked analysis and the review text
   model/interface.py     text model interface, results and errors
   model/fake.py          scripted fake for tests
   model/schema.py        JSON schema for structured output
@@ -263,6 +315,8 @@ src/voice_interviewer/   application package
   evals/run.py           evaluation runner and command line
   evals/plan_check.py    checks a prepared plan against a case
   evals/move_check.py    runs the interviewer on a case and checks its move
+  evals/draft_check.py   checks a draft's analysis against a case
+  evals/end_to_end.py    runs synthetic cases from job text to draft
   evals/labels.py        labelling sheets, reviewer agreement and adjudication
 docs/                    evaluation protocol
 evals/                   versioned synthetic datasets

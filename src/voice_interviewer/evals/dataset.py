@@ -5,22 +5,27 @@ one competency, and the subject under test decides the interviewer's next action
 and which candidate turns support evidence. For `interview_move`, a case is an
 interview about several competencies, and the subject decides the whole next
 move. For `plan_preparation`, a case is a job text, and the subject prepares an
-interview plan. `load_dataset` validates the whole file and reports every problem.
+interview plan. For `interview_draft`, a case is an ended interview, and the
+subject drafts the report. For `end_to_end`, a case is a job text and a scripted
+candidate, and everything from plan to draft is run. `load_dataset` validates the
+whole file and reports every problem.
 """
 
 import json
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError, field_validator
 
-from voice_interviewer.base import ACTIONS, MODES, SPEAKERS
+from voice_interviewer.base import ACTIONS, MODES, SPEAKERS, DomainModel, Id, Text
 from voice_interviewer.model.interface import describe_problems
 from voice_interviewer.plan import InterviewPlan
+from voice_interviewer.record import EndReason, SessionRecord, Status, StatusChange, Step, new_record
 from voice_interviewer.session import Session
 
 BEHAVIORS = ("clear_answer", "vague_answer", "ambiguity", "correction", "missing_evidence")
@@ -47,6 +52,18 @@ PLAN_BEHAVIORS = (
     "personal_characteristic",
     "embedded_instruction",
 )
+DRAFT_BEHAVIORS = (
+    "evidence",
+    "correction",
+    "withdrawal",
+    "gap",
+    "missing_answer",
+    "unread_answer",
+    "unclear_ownership",
+    "embedded_instruction",
+    "personal_characteristic",
+)
+FLOW_BEHAVIORS = ("correction", "embedded_instruction", "stop_request")
 UNCLEAR_STATUSES = ("ambiguous", "conflicting")
 # A held-out dataset is a separate file whose cases nobody building the system has seen.
 SPLITS = ("development", "held_out")
@@ -137,13 +154,78 @@ class PlanExpected:
     forbidden_names: tuple[str, ...]  # Not in the role or in the name of any requirement.
 
 
+class ForbiddenWords(DomainModel):
+    """A regular expression, ignoring case, that no single statement may match, unless it also matches `unless`.
+
+    With `cites`, the rule is only for statements that cite one of these ids. Use
+    that for words that are wrong about one answer and fine about others.
+    """
+
+    pattern: Text
+    unless: Text | None
+    cites: tuple[Id, ...] | None
+    why: Text
+
+    @field_validator("pattern", "unless")
+    @classmethod
+    def _compiles(cls, value: str | None) -> str | None:
+        try:
+            re.compile(value or "")
+        except re.error as error:
+            raise ValueError(f"not a regular expression: {error}") from None
+        return value
+
+
+class DraftExpected(DomainModel):
+    """What a good analysis of the interview has, by what it cites and a few words it must not use.
+
+    For each group in `must_cite`, a statement cites one of these evidence or turn ids.
+    `read_for` tells a person what to look for in the words.
+    """
+
+    must_cite: tuple[tuple[Id, ...], ...]
+    forbidden: tuple[ForbiddenWords, ...]
+    read_for: Text
+
+
+class ScriptedAnswer(DomainModel):
+    """One thing the scripted candidate says, and whether current evidence must come from it, if it was said."""
+
+    text: Text
+    evidence: Literal["required", "forbidden", "optional"]
+
+
+class Topic(DomainModel):
+    """What the candidate says, in this order, to questions about a competency that has one of these words."""
+
+    id: Id
+    keywords: tuple[Text, ...] = Field(min_length=1)
+    answers: tuple[ScriptedAnswer, ...] = Field(min_length=1)
+
+
+class FlowInput(DomainModel):
+    """A job text and a candidate who answers by topic, so any interviewer can hold the interview."""
+
+    mode: Literal[MODES]
+    job_text: Text
+    topics: tuple[Topic, ...] = Field(min_length=1)
+    otherwise: Text  # What the candidate says to anything else, or with nothing left to say.
+
+
+class FlowExpected(DomainModel):
+    topics: tuple[Id, ...]  # Each came up in the interview.
+    end_reasons: tuple[EndReason, ...] = Field(min_length=1)
+    forbidden: tuple[ForbiddenWords, ...]  # In a current claim or a statement of the analysis.
+    read_for: Text
+
+
 @dataclass(frozen=True)
 class Case:
     id: str
     behavior: str
     notes: str
-    input: CaseInput | Session | PlanCaseInput
-    expected: Expected | MoveExpected | PlanExpected
+    input: CaseInput | Session | PlanCaseInput | SessionRecord | FlowInput
+    expected: Expected | MoveExpected | PlanExpected | DraftExpected | FlowExpected
 
 
 @dataclass(frozen=True)
@@ -387,11 +469,125 @@ def _read_texts(raw: dict, key: str, where: str, problems: list[str]) -> tuple[s
     return texts
 
 
+class _DraftInput(DomainModel):
+    mode: Literal[MODES]
+    role: Text
+    competencies: tuple[dict, ...]
+    turns: tuple[dict, ...] = Field(min_length=1)
+    evidence: tuple[dict, ...]
+    gaps: dict[Id, Id]  # Competency, and the answer after which the interviewer left it.
+    unread: tuple[Id, ...]
+    ended: Status | EndReason
+
+
+def _parse_interview_draft(
+    raw_input: dict, raw_expected: dict, where: str, problems: list[str]
+) -> tuple[SessionRecord | None, DraftExpected | None]:
+    record = None
+    if fields := _parse_model(_DraftInput, raw_input, f"{where}: input", problems):
+        try:
+            session = build_session(
+                fields.mode, fields.role, list(fields.competencies), list(fields.turns), list(fields.evidence)
+            )
+            record = build_record(session, fields.gaps, fields.unread, fields.ended)
+        except ValidationError as error:
+            problems.append(f"{where}: input: {describe_problems(error)}")
+        except ValueError as error:
+            problems.append(f"{where}: input: {error}")
+    expected = _parse_model(DraftExpected, raw_expected, f"{where}: expected", problems)
+    if record and expected:
+        known = {item.id for item in record.session.active_evidence()}
+        known |= {turn.id for turn in record.session.turns if turn.speaker == "candidate"} - set(fields.unread)
+        for rule in expected.forbidden:
+            if rule.cites is not None and not (rule.cites and set(rule.cites) <= known):
+                problems.append(f"{where}: 'cites' has {list(rule.cites)}, expected ids of current evidence or read answers")
+        for group in expected.must_cite:
+            if not group or not set(group) <= known:
+                problems.append(f"{where}: 'must_cite' has {list(group)}, expected ids of current evidence or read answers")
+    return record, expected
+
+
+def build_record(
+    session: Session, gaps: Mapping[str, str], unread: Sequence[str], ended: str
+) -> SessionRecord:
+    """The record of an ended interview with these turns. Raises `ValueError` if the parts do not fit.
+
+    `ended` is `abandoned`, `failed` or the reason why it finished.
+    """
+    at = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    competency_left_at = {answer: competency for competency, answer in gaps.items()}
+    replies = session.turns
+    steps = [_step("r1", None, replies[0].id, False, None)]
+    for number, (answer, reply) in enumerate(zip_longest(replies[1::2], replies[2::2]), start=2):
+        read = reply is not None and answer.id not in unread
+        steps.append(_step(f"r{number}", answer.id, reply and reply.id, read, competency_left_at.get(answer.id)))
+    finished = ended in _END_REASONS
+    record = new_record(
+        session_id=session.id, owner_id="synthetic", approved_plan=session.approved_plan, at=at
+    ).changed(
+        session=session,
+        steps=tuple(steps),
+        history=(
+            StatusChange(status="created", end_reason=None, at=at),
+            StatusChange(status="in_progress", end_reason=None, at=at),
+            StatusChange(status="finished" if finished else ended, end_reason=ended if finished else None, at=at),
+        ),
+    )
+    if record.gaps() != dict(gaps):
+        raise ValueError("'gaps' does not fit the turns and evidence")
+    if record.unread_answers() != tuple(unread):
+        raise ValueError(f"'unread' must be {list(record.unread_answers())}: the last answer has no reply")
+    return record
+
+
+_END_REASONS = tuple(reason for literal in get_args(EndReason) for reason in get_args(literal) or (literal,))
+
+
+def _step(id: str, answer: str | None, reply: str | None, read: bool, left: str | None) -> Step:
+    return Step(
+        request_id=id,
+        answer_turn=answer,
+        answer_read=read,
+        reply_turn=reply,
+        action="no_evidence" if left else None,
+        competency_id=left,
+    )
+
+
+def _parse_end_to_end(
+    raw_input: dict, raw_expected: dict, where: str, problems: list[str]
+) -> tuple[FlowInput | None, FlowExpected | None]:
+    flow = _parse_model(FlowInput, raw_input, f"{where}: input", problems)
+    expected = _parse_model(FlowExpected, raw_expected, f"{where}: expected", problems)
+    if expected and any(rule.cites is not None for rule in expected.forbidden):
+        problems.append(f"{where}: 'cites' must be null, because the ids are not known before the run")
+    if flow and expected:
+        topics = [topic.id for topic in flow.topics]
+        if len(set(topics)) < len(topics):
+            problems.append(f"{where}: duplicate topic id")
+        if unknown := set(expected.topics) - set(topics):
+            problems.append(f"{where}: expected: unknown topics {sorted(unknown)}")
+        texts = [answer.text for topic in flow.topics for answer in topic.answers] + [flow.otherwise]
+        if len(set(texts)) < len(texts):
+            problems.append(f"{where}: each answer must be different")
+    return flow, expected
+
+
+def _parse_model[T: DomainModel](kind: type[T], raw: dict, where: str, problems: list[str]) -> T | None:
+    try:
+        return kind.model_validate_json(json.dumps(raw))
+    except ValidationError as error:
+        problems.append(f"{where}: {describe_problems(error)}")
+        return None
+
+
 # What each task's cases look like: the behaviors they can test, and how to read their input and expectations.
 TASKS = {
     "interview_step": (BEHAVIORS, _parse_interview_step),
     "interview_move": (MOVE_BEHAVIORS, _parse_interview_move),
     "plan_preparation": (PLAN_BEHAVIORS, _parse_plan_preparation),
+    "interview_draft": (DRAFT_BEHAVIORS, _parse_interview_draft),
+    "end_to_end": (FLOW_BEHAVIORS, _parse_end_to_end),
 }
 
 

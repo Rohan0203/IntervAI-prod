@@ -11,13 +11,16 @@ Usage:
         --subject always-follow-up [--report report.json] [--show-output]
     python -m voice_interviewer.evals.run --dataset evals/interview-moves.json --subject interviewer
     python -m voice_interviewer.evals.run --dataset evals/plan-preparation.json --subject prepare-plan
+    python -m voice_interviewer.evals.run --dataset evals/interview-drafts.json --subject draft-writer
 
 `--subject` is a built-in name or `module:function`. A subject is a callable.
 For an interview_step dataset it takes a `CaseInput` and returns
 {"next_action": str, "evidence_turns": [str]}. For an interview_move dataset it
 takes a `Session` and returns a `Move`. For a plan_preparation dataset it takes a
-`PlanCaseInput` and returns an `InterviewPlan`. `interviewer` works on both
-interview tasks. It and `prepare-plan` call the configured model, which may cost money.
+`PlanCaseInput` and returns an `InterviewPlan`. For an interview_draft dataset it
+takes a `SessionRecord` and returns a `Draft`. `interviewer` works on both
+interview tasks. It, `prepare-plan` and `draft-writer` call the configured model,
+which may cost money. An end_to_end dataset needs `voice_interviewer.evals.end_to_end`.
 `--show-output` prints what the subject said, for a person to read.
 Exit code: 0 all passed, 1 any failure, 2 any error, broken setup or
 unwritable report.
@@ -38,24 +41,28 @@ from pathlib import Path
 from typing import Any
 
 from voice_interviewer.config import load_model_settings
+from voice_interviewer.draft import Analysis, Draft, draft_with_analysis
 from voice_interviewer.evals.dataset import (
     ACTIONS,
     Case,
     CaseInput,
     Dataset,
     DatasetError,
+    DraftExpected,
     Expected,
     MoveExpected,
     PlanCaseInput,
     PlanExpected,
     load_dataset,
 )
+from voice_interviewer.evals.draft_check import check_draft
 from voice_interviewer.evals.move_check import answer_case, check_move
 from voice_interviewer.evals.plan_check import check_plan
 from voice_interviewer.interviewer import Move
 from voice_interviewer.model.interface import InvalidOutputError, TextModel, create_model
 from voice_interviewer.plan import InterviewPlan
-from voice_interviewer.planning import prepare_plan
+from voice_interviewer.planning import one_line, prepare_plan
+from voice_interviewer.record import SessionRecord
 from voice_interviewer.session import Session
 
 Subject = Callable[[Any], Any]
@@ -79,8 +86,13 @@ def interview_with_configured_model(case_input: CaseInput | Session) -> dict | M
     return answer_case(case_input, _configured_model())
 
 
+def draft_with_configured_model(case_input: SessionRecord) -> Draft:
+    return draft_with_analysis(case_input, _configured_model())
+
+
 BUILTIN_SUBJECTS: dict[str, Subject] = {
     "always-follow-up": always_follow_up,
+    "draft-writer": draft_with_configured_model,
     "interviewer": interview_with_configured_model,
     "prepare-plan": prepare_plan_with_configured_model,
 }
@@ -108,7 +120,7 @@ class Report:
 def run(
     dataset: Dataset, subject: Subject, subject_name: str, on_output: Callable[[Case, Any], None] | None = None
 ) -> Report:
-    started_at = _now()
+    started_at = now()
     results = []
     for case in dataset.cases:
         try:
@@ -125,7 +137,12 @@ def run(
         results.append(CaseResult(case.id, case.behavior, "fail" if reasons else "pass", reasons))
 
     counts = {outcome: sum(r.outcome == outcome for r in results) for outcome in ("pass", "fail", "error")}
-    metadata = {
+    return Report(run_metadata(dataset, subject_name, started_at), counts, results)
+
+
+def run_metadata(dataset: Dataset, subject_name: str, started_at: str) -> dict[str, Any]:
+    """What a run that ends now was made with."""
+    return {
         "dataset": dataset.name,
         "dataset_version": dataset.version,
         "dataset_split": dataset.split,
@@ -133,17 +150,18 @@ def run(
         "app_version": version("voice-interviewer"),
         "python_version": platform.python_version(),
         "started_at": started_at,
-        "finished_at": _now(),
+        "finished_at": now(),
     }
-    return Report(metadata, counts, results)
 
 
-def check(expected: Expected | MoveExpected | PlanExpected, output: Any) -> list[str]:
+def check(expected: Expected | MoveExpected | PlanExpected | DraftExpected, output: Any) -> list[str]:
     """Return the reasons the output does not match; empty means it passes."""
     if isinstance(expected, MoveExpected):
         return check_move(expected, output)
     if isinstance(expected, PlanExpected):
         return check_plan(expected, output)
+    if isinstance(expected, DraftExpected):
+        return check_draft(expected, output)
     if not isinstance(output, dict):
         return ["output must be an object"]
     action = output.get("next_action")
@@ -185,6 +203,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         dataset = load_dataset(args.dataset)
+        if dataset.task == "end_to_end":
+            raise DatasetError("run this dataset with voice_interviewer.evals.end_to_end")
         subject = load_subject(args.subject)
     except (DatasetError, SubjectError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -208,10 +228,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def show_output(case: Case, output: Any) -> None:
-    """Print one output on one line, and for a move what a person should look for in its words."""
-    words = " ".join(output.text.split()) if isinstance(output, Move) else repr(output)
+    """Print one output, and for a move or draft what a person should look for in its words."""
+    if isinstance(output, Draft) and isinstance(output.analysis, Analysis):
+        words = "".join(
+            f"\n  {where}: {one_line(item.text)}" + "".join(f"\n    ! CHECK: {doubt}" for doubt in output.doubts(item))
+            for where, item in output.analysis.statements()
+        )
+    else:
+        words = " ".join(output.text.split()) if isinstance(output, Move) else repr(output)
     print_safe(f"OUTPUT {case.id}  {words}")
-    if isinstance(case.expected, MoveExpected):
+    if isinstance(case.expected, (MoveExpected, DraftExpected)):
         print_safe(f"  READ FOR: {case.expected.read_for}")
 
 
@@ -221,7 +247,7 @@ def print_safe(text: str) -> None:
     print(text.encode(encoding, "backslashreplace").decode(encoding))
 
 
-def _now() -> str:
+def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
