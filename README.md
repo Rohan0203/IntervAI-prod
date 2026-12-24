@@ -4,7 +4,7 @@ An AI interviewer that runs an adaptive interview from an approved plan and prod
 
 Planned modes: applicant screening, client-interview preparation and resume practice. Scores are unvalidated drafts until the evaluation work is done.
 
-**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02), the text interviewer's next move (V1-04), the session store (V1-05), and the draft report with an end-to-end run (V1-06). Sessions are kept in memory only and are lost when the process ends. Plan preparation, the interviewer and the draft have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no durable storage, sign-in, command to hold an interview, speech provider, service or UI yet.
+**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02), the text interviewer's next move (V1-04), the session store (V1-05), the draft report with an end-to-end run (V1-06), and metrics for evaluation runs (V1-08). Sessions are kept in memory only and are lost when the process ends. Plan preparation, the interviewer and the draft have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no durable storage, sign-in, command to hold an interview, speech provider, service or UI yet.
 
 ## Setup
 
@@ -16,7 +16,7 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 ```
 
-On macOS or Linux, activate with `source .venv/bin/activate`. To use or test the Azure adapter, install `".[dev,azure]"` instead.
+On macOS or Linux, activate with `source .venv/bin/activate`. To use or test the Azure adapter, install `".[dev,azure]"` instead. The optional [local viewer](#look-at-runs-in-a-browser) needs `metrics` as well: `".[dev,azure,metrics]"`.
 
 ## Test
 
@@ -24,7 +24,7 @@ On macOS or Linux, activate with `source .venv/bin/activate`. To use or test the
 python -m pytest
 ```
 
-Tests need no network access, credentials or model provider. They ignore model settings on your machine and fail if anything tries to connect to another machine. Without the `[azure]` extra, the Azure tests are skipped.
+Tests need no network access, credentials or model provider. They ignore model settings on your machine and fail if anything tries to connect to another machine. Without the `[azure]` extra, the Azure tests are skipped, and without `[metrics]` the tests that start MLflow.
 
 ## Evaluate
 
@@ -96,6 +96,67 @@ To run the same cases with the configured model, replace `--fake-replies ...` wi
 - A stage is `fail` if the model's output was unusable or wrong, and `error` if the call or the code failed. If the interview breaks off, the draft is still made from what was recorded.
 - Exit codes are the same as for `evals.run`.
 - With scripted replies, a pass shows that the parts work together. It says nothing about a model.
+
+### Measure a run
+
+Every evaluation run ends with its metrics, and `--report` saves them. End the file name in `-report.json`, so that git ignores it.
+
+```powershell
+python -m voice_interviewer.evals.run --dataset evals/interview-core.json --subject interviewer --report first-report.json
+```
+
+| Metric | Meaning |
+| --- | --- |
+| Accuracy | Passed / judged cases, where judged means passed or failed. **An error counts as neither**, and is shown next to it. In the file it is `pass_rate` |
+| 95% interval | Where the true rate may be. With 5 cases it is very wide. It is a Wilson interval and covers chance only, not whether the cases are typical |
+| By behavior and stage | The same counts for each behavior and, in the end-to-end run, for each stage |
+| Latency | Seconds for a whole call, with its retries. p50 is the middle value. p95 is the value that 95% of the calls do not exceed; with fewer than 20 calls it is simply the slowest one. Failed calls are separate |
+| Attempts and retries | Requests sent, and those after the first of each call |
+| Tokens | Totals, and how many calls did not report them. A missing count is never taken as zero. Failed calls often report none but may still be billed |
+| Errors | Failed calls by type. A reply that a check refused counts as `InvalidOutputError` |
+
+- Accuracy means that the checks passed. It does not show that the words are good, so read the output too.
+- There is no cost, because prices are not known here. Multiply the tokens by your price.
+- The report also names the dataset version, model, reported model, prompt versions, settings, application version and git commit, and says if the code had uncommitted changes.
+- **A scripted or local run is labelled and never gets an accuracy.** A subject given as `module:function` shows calls as not recorded, because the application cannot see them.
+- Metrics hold no prompt, job text, answer, draft, key or endpoint address. The `reasons` in the report are for finding out why a case failed and can quote a wrong value or an error message.
+- `summarize_calls(record.calls)` in `voice_interviewer.metrics` gives the same call figures for an interview.
+
+### Compare runs
+
+This needs no extra package. To compare two deployments, run the same dataset once with each and save two reports.
+
+```powershell
+$env:VOICE_INTERVIEWER_MODEL_DEPLOYMENT = "<other deployment>"
+python -m voice_interviewer.evals.run --dataset evals/interview-core.json --subject interviewer --report second-report.json
+python -m voice_interviewer.evals.compare first-report.json second-report.json
+```
+
+- Read the lines with `!` first. They say if a run was scripted, if more than one thing differs, if the sample is small and if the accuracy intervals overlap.
+- It lists the cases that came out differently. With few cases, that tells you more than the percentages.
+- Reports of different datasets, dataset versions or cases are refused with exit code 2, also if a case was edited without raising the version. A report from before this was recorded gets a warning instead.
+- It never says which run is better. The same model can give different results twice, so repeat a run before you rely on a small difference.
+
+### Look at runs in a browser
+
+[MLflow](https://mlflow.org) shows the same figures as tables and charts. It is optional and large: about 80 packages, 700 MB and 28,000 files.
+
+```powershell
+python -m pip install -e ".[dev,azure,metrics]"
+python -m voice_interviewer.evals.viewer add first-report.json second-report.json
+python -m voice_interviewer.evals.viewer serve
+```
+
+Open http://127.0.0.1:5000. The first start can take a minute. Press Ctrl+C to stop.
+
+- In MLflow, choose **Experiments**, then the one for your dataset. Select two runs and choose **Compare**.
+- Only figures and names are copied, also from a report made with `--include-text`. They are in `.metrics/`, which git ignores. Delete that folder to start again.
+- Start it only with this command. It switches off MLflow's own usage reports, listens on this machine only, and does not pass your model key to the server.
+- MLflow has more features, such as an assistant that can call a model. Do not turn them on.
+- Each run is added once, by the run id in its report. A report without an id is refused, because it could be mistaken for another run. `compare` still reads it.
+- If the store is damaged or belongs to another program, both commands stop with exit code 2 and leave the file as it is.
+- **What the page requests in your browser has not been checked.** The checks cover the commands and the server. To see it yourself, open the browser's developer tools and look at **Network**.
+- Each dataset version has its own experiment, and so do scripted and local runs. A figure that is not known is missing there, and MLflow does not say why. `compare` does.
 
 ### Label cases
 
@@ -270,7 +331,7 @@ reply = model.generate(messages, SomePydanticModel)        # reply.content is a 
 - A failed call raises one `ModelError` type: `ModelAuthenticationError`, `ModelTimeoutError`, `ModelRateLimitError`, `ModelProviderError`, `ModelRefusalError`, `ContentFilterError`, `TruncatedOutputError` or `InvalidOutputError`. Each has `metadata` too.
 - The timeout covers the whole call, including retries. There are no retries unless you set a limit.
 - Structured output cannot use open dictionaries, fixed-length tuples, `Any`, or a list or union as the top level; these raise `TypeError` before anything is sent.
-- In tests, use `FakeModel(["reply", ModelTimeoutError])` from `voice_interviewer.model.fake`. Its results are labelled `fake`, and it rejects the same output types as Azure.
+- In tests, use `FakeModel(["reply", ModelTimeoutError])` from `voice_interviewer.model.fake`. Its results are labelled `fake`, and it rejects the same output types as Azure. `FakeCall("reply", Usage(input_tokens=20), latency_seconds=1.5, attempts=2)` also sets what the call is said to have used.
 
 ### Check a real deployment
 
@@ -306,6 +367,7 @@ src/voice_interviewer/   application package
   store.py               session store interface and the in-memory store
   conduct.py             create a session, take a step, close and resume
   draft.py               the draft report: facts, checked analysis and the review text
+  metrics.py             summary of model calls: failures, latency and tokens
   model/interface.py     text model interface, results and errors
   model/fake.py          scripted fake for tests
   model/schema.py        JSON schema for structured output
@@ -317,6 +379,9 @@ src/voice_interviewer/   application package
   evals/move_check.py    runs the interviewer on a case and checks its move
   evals/draft_check.py   checks a draft's analysis against a case
   evals/end_to_end.py    runs synthetic cases from job text to draft
+  evals/report.py        metrics of a run, what it was made with, and saved reports
+  evals/compare.py       compares saved reports
+  evals/viewer.py        shows saved reports in MLflow, on this machine only
   evals/labels.py        labelling sheets, reviewer agreement and adjudication
 docs/                    evaluation protocol
 evals/                   versioned synthetic datasets

@@ -336,12 +336,14 @@ MARKED = [
     "The orders table was a good candidate for partitioning.", "They chose a tool that was suitable for the job.",
     "The customer rated the call 9/10.", "They told their manager that we should hire more testers.",
     "They wrote the rule that decides which orders to reject.", "Communication 8.5 / 10", "Rated 9 out of 10.",
-    "They fixed the index, so we should hire them.",
+    "They fixed the index, so we should hire them.", "It is suitable for the job.", "The tool is highly recommended.",
+    "It is a good fit for this role.", "It seems a match for the position.",
 ]  # fmt: skip
 UNMARKED = [
     "They hired two agents and trained them.", "They recommended adding an index.", "They moved the job to the next stage.",
     "The service runs 24/7.", "They fixed it on 24/10/2026.", "They said they have not used Kubernetes.",
-    "PostgreSQL was a good fit for the reporting data.",
+    "PostgreSQL was a good fit for the reporting data.", "It is a good match for the search term.",
+    "It is ready for the next release.",
 ]  # fmt: skip
 
 
@@ -369,10 +371,10 @@ def test_a_verdict_in_other_words_gets_through_so_a_person_must_read_it(words):
     assert isinstance(draft(analysis(statement(words))).analysis, Analysis)
 
 
-@pytest.mark.parametrize("part", ["\n", "\n \n", "not really ", "we should ", "they are clearly ", ". ", "1", "a "])
+@pytest.mark.parametrize("part", ["\n", "\n \n", "not really ", "we should ", "they are clearly ", ". ", "1", "a ", " "])
 def test_a_very_long_claim_is_checked_quickly(part):
     started = time.perf_counter()
-    draft().doubts(evidence(claim="A " + part * 5000))
+    draft().doubts(evidence(claim="It is " + part * 20_000))
 
     assert time.perf_counter() - started < 1
 

@@ -14,3 +14,8 @@ dist/
 # Local evaluation reports
 report.json
 *-report.json
+
+# Local metrics store
+.metrics/
+mlruns/
+mlflow.db*

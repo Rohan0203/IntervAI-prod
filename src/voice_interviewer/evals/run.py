@@ -22,25 +22,26 @@ takes a `SessionRecord` and returns a `Draft`. `interviewer` works on both
 interview tasks. It, `prepare-plan` and `draft-writer` call the configured model,
 which may cost money. An end_to_end dataset needs `voice_interviewer.evals.end_to_end`.
 `--show-output` prints what the subject said, for a person to read.
+The run ends with its metrics, which `--report` saves too. `compare` and `viewer`
+read them. Calls to the model are measured for these three subjects only.
 Exit code: 0 all passed, 1 any failure, 2 any error, broken setup or
 unwritable report.
 """
 
 import argparse
 import importlib
-import json
 import os
-import platform
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from functools import cache
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from voice_interviewer.config import load_model_settings
+from pydantic import BaseModel
+
+from voice_interviewer.config import ConfigError, ModelSettings, load_model_settings
+from voice_interviewer.draft import PROMPT_VERSION as DRAFT_PROMPT
 from voice_interviewer.draft import Analysis, Draft, draft_with_analysis
 from voice_interviewer.evals.dataset import (
     ACTIONS,
@@ -51,19 +52,27 @@ from voice_interviewer.evals.dataset import (
     DraftExpected,
     Expected,
     MoveExpected,
-    PlanCaseInput,
     PlanExpected,
     load_dataset,
 )
 from voice_interviewer.evals.draft_check import check_draft
 from voice_interviewer.evals.move_check import answer_case, check_move
 from voice_interviewer.evals.plan_check import check_plan
+from voice_interviewer.evals.report import RunMetrics, describe_metrics, measure, now, run_metadata, write_report
+from voice_interviewer.interviewer import PROMPT_VERSION as INTERVIEW_PROMPT
 from voice_interviewer.interviewer import Move
-from voice_interviewer.model.interface import InvalidOutputError, TextModel, create_model
-from voice_interviewer.plan import InterviewPlan
+from voice_interviewer.metrics import CaseCall
+from voice_interviewer.model.interface import (
+    CallMetadata,
+    InvalidOutputError,
+    Message,
+    ModelError,
+    Reply,
+    TextModel,
+    create_model,
+)
+from voice_interviewer.planning import PROMPT_VERSION as PLAN_PROMPT
 from voice_interviewer.planning import one_line, prepare_plan
-from voice_interviewer.record import SessionRecord
-from voice_interviewer.session import Session
 
 Subject = Callable[[Any], Any]
 
@@ -78,23 +87,61 @@ def _configured_model() -> TextModel:
     return create_model(load_model_settings(os.environ))
 
 
-def prepare_plan_with_configured_model(case_input: PlanCaseInput) -> InterviewPlan:
-    return prepare_plan(case_input.job_text, case_input.mode, _configured_model()).plan
+class CallLog:
+    """Keeps the metadata of the calls that a subject makes for one case. It keeps nothing that was sent or said."""
+
+    def __init__(self, stage: str, prompt_version: str):
+        self.stage, self.prompt_version = stage, prompt_version
+        self._seen: list[tuple[CallMetadata, str | None]] = []
+
+    def watch(self, model: TextModel) -> TextModel:
+        return _WatchedModel(model, self._seen)
+
+    def take(self, error: BaseException | None) -> list[CaseCall]:
+        """The calls since the last `take`, given the error that the subject ended with.
+
+        A check can refuse a reply after the call. Only a refused reply is
+        followed by another call, so all but the last were refused.
+        """
+        refused = InvalidOutputError.__name__
+        last = type(error).__name__ if isinstance(error, ModelError) else None
+        errors = [name or refused for _, name in self._seen[:-1]] + [name or last for _, name in self._seen[-1:]]
+        calls = [
+            CaseCall(stage=self.stage, prompt_version=self.prompt_version, error=name, metadata=metadata)
+            for (metadata, _), name in zip(self._seen, errors)
+        ]
+        self._seen.clear()
+        return calls
 
 
-def interview_with_configured_model(case_input: CaseInput | Session) -> dict | Move:
-    return answer_case(case_input, _configured_model())
+class _WatchedModel:
+    def __init__(self, model: TextModel, seen: list[tuple[CallMetadata, str | None]]):
+        self._model, self._seen = model, seen
+
+    def generate[T: str | BaseModel](self, messages: Sequence[Message], output_type: type[T] = str) -> Reply[T]:
+        try:
+            reply = self._model.generate(messages, output_type)
+        except ModelError as error:
+            self._seen.append((error.metadata, type(error).__name__))
+            raise
+        self._seen.append((reply.metadata, None))
+        return reply
 
 
-def draft_with_configured_model(case_input: SessionRecord) -> Draft:
-    return draft_with_analysis(case_input, _configured_model())
+@dataclass(frozen=True)
+class ModelSubject:
+    answer: Callable[[Any, TextModel], Any]
+    stage: str
+    prompt_version: str
 
 
-BUILTIN_SUBJECTS: dict[str, Subject] = {
+BUILTIN_SUBJECTS: dict[str, Subject | ModelSubject] = {
     "always-follow-up": always_follow_up,
-    "draft-writer": draft_with_configured_model,
-    "interviewer": interview_with_configured_model,
-    "prepare-plan": prepare_plan_with_configured_model,
+    "draft-writer": ModelSubject(draft_with_analysis, "draft", DRAFT_PROMPT),
+    "interviewer": ModelSubject(answer_case, "interview", INTERVIEW_PROMPT),
+    "prepare-plan": ModelSubject(
+        lambda case_input, model: prepare_plan(case_input.job_text, case_input.mode, model).plan, "plan", PLAN_PROMPT
+    ),
 }
 
 
@@ -108,50 +155,49 @@ class CaseResult:
     behavior: str
     outcome: str
     reasons: list[str]
+    call_details: list[CaseCall] | None  # None if calls were not recorded, which is not the same as none.
 
 
 @dataclass(frozen=True)
 class Report:
     metadata: dict[str, Any]
     counts: dict[str, int]
+    metrics: RunMetrics
     results: list[CaseResult]
 
 
 def run(
-    dataset: Dataset, subject: Subject, subject_name: str, on_output: Callable[[Case, Any], None] | None = None
+    dataset: Dataset,
+    subject: Subject | ModelSubject,
+    subject_name: str,
+    on_output: Callable[[Case, Any], None] | None = None,
+    model_for: Callable[[], TextModel] | None = None,
+    settings: ModelSettings | None = None,
 ) -> Report:
-    started_at = now()
+    """Run every case. A `ModelSubject` needs `model_for`, which gives its model. `settings` are recorded, not used."""
+    log = CallLog(subject.stage, subject.prompt_version) if isinstance(subject, ModelSubject) else None
+    metadata = run_metadata(dataset, subject_name, {log.stage: log.prompt_version} if log else {}, settings)
+
     results = []
     for case in dataset.cases:
+        failure = None
         try:
-            output = subject(case.input)
-        except InvalidOutputError as error:
-            reasons = [f"{type(error).__name__}: {error}"]
+            output = subject.answer(case.input, log.watch(model_for())) if log else subject(case.input)
         except (Exception, SystemExit) as error:  # Any subject failure is recorded, never hidden.
-            results.append(CaseResult(case.id, case.behavior, "error", [f"{type(error).__name__}: {error}"]))
-            continue
+            failure = error
+            outcome = "fail" if isinstance(error, InvalidOutputError) else "error"
+            reasons = [f"{type(error).__name__}: {error}"]
         else:
             if on_output:
                 on_output(case, output)
             reasons = check(case.expected, output)
-        results.append(CaseResult(case.id, case.behavior, "fail" if reasons else "pass", reasons))
+            outcome = "fail" if reasons else "pass"
+        results.append(CaseResult(case.id, case.behavior, outcome, reasons, log.take(failure) if log else None))
 
     counts = {outcome: sum(r.outcome == outcome for r in results) for outcome in ("pass", "fail", "error")}
-    return Report(run_metadata(dataset, subject_name, started_at), counts, results)
-
-
-def run_metadata(dataset: Dataset, subject_name: str, started_at: str) -> dict[str, Any]:
-    """What a run that ends now was made with."""
-    return {
-        "dataset": dataset.name,
-        "dataset_version": dataset.version,
-        "dataset_split": dataset.split,
-        "subject": subject_name,
-        "app_version": version("voice-interviewer"),
-        "python_version": platform.python_version(),
-        "started_at": started_at,
-        "finished_at": now(),
-    }
+    calls = [call for result in results for call in result.call_details] if log else None
+    metrics = measure([(result.behavior, result.outcome) for result in results], calls)
+    return Report(metadata | {"finished_at": now()}, counts, metrics, results)
 
 
 def check(expected: Expected | MoveExpected | PlanExpected | DraftExpected, output: Any) -> list[str]:
@@ -178,7 +224,7 @@ def check(expected: Expected | MoveExpected | PlanExpected | DraftExpected, outp
     return reasons
 
 
-def load_subject(spec: str) -> Subject:
+def load_subject(spec: str) -> Subject | ModelSubject:
     if spec in BUILTIN_SUBJECTS:
         return BUILTIN_SUBJECTS[spec]
     module_name, _, function_name = spec.partition(":")
@@ -210,14 +256,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
-    report = run(dataset, subject, args.subject, show_output if args.show_output else None)
+    settings = None
+    if isinstance(subject, ModelSubject):
+        try:
+            settings = load_model_settings(os.environ)
+        except ConfigError:
+            pass  # Each case reports it.
+    report = run(dataset, subject, args.subject, show_output if args.show_output else None, _configured_model, settings)
     for result in report.results:
         detail = "; ".join(result.reasons)
         print_safe(f"{result.outcome.upper():5} {result.case_id}" + (f"  {detail}" if detail else ""))
     print_safe(f"{report.counts} dataset={dataset.name} v{dataset.version} split={dataset.split} subject={args.subject}")
+    for line in describe_metrics(report.metrics):
+        print_safe(line)
     if args.report:
         try:
-            args.report.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
+            write_report(args.report, report)
         except OSError as error:
             print(f"error: cannot write report {args.report}: {error}", file=sys.stderr)
             return 2
@@ -245,10 +299,6 @@ def print_safe(text: str) -> None:
     """Print, escaping characters the output encoding lacks (redirected Windows output is often cp1252)."""
     encoding = sys.stdout.encoding or "utf-8"
     print(text.encode(encoding, "backslashreplace").decode(encoding))
-
-
-def now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 if __name__ == "__main__":

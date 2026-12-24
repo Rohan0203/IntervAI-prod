@@ -6,8 +6,8 @@ import pytest
 from pydantic import BaseModel
 
 from voice_interviewer.config import ConfigError, load_model_settings
-from voice_interviewer.model.fake import FakeModel, FakeRequest
-from voice_interviewer.model.interface import CallMetadata, Message, ModelRateLimitError, create_model
+from voice_interviewer.model.fake import FakeCall, FakeModel, FakeRequest
+from voice_interviewer.model.interface import CallMetadata, Message, ModelRateLimitError, Usage, create_model
 
 QUESTION = [Message(role="user", content="Synthetic question?")]
 
@@ -21,6 +21,17 @@ def test_fake_is_labelled_in_results_and_errors():
     assert caught.value.metadata.provider == "fake"
     assert caught.value.metadata.deployment == "fake"
     assert "fake" in str(caught.value)
+
+
+def test_fake_reports_what_a_call_used_only_if_told_to():
+    used = Usage(input_tokens=20, output_tokens=0)
+    model = FakeModel(["Text.", FakeCall("Text.", used, latency_seconds=1.5, attempts=3), FakeCall(ModelRateLimitError, used)])
+
+    assert model.generate(QUESTION).metadata.usage == Usage()
+    assert model.generate(QUESTION).metadata == CallMetadata("fake", "fake", 1.5, 3, None, used)
+    with pytest.raises(ModelRateLimitError) as caught:
+        model.generate(QUESTION)
+    assert caught.value.metadata.usage == used
 
 
 @pytest.mark.parametrize("latency", [float("nan"), float("inf"), float("-inf")])

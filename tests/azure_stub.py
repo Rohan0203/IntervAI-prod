@@ -1,6 +1,8 @@
 """A local HTTP server that answers like Azure's chat completions endpoint, from a script."""
 
 import json
+import select
+import socket
 import threading
 import time
 from contextlib import contextmanager
@@ -46,6 +48,7 @@ class Stub:
         self.url = f"http://127.0.0.1:{port}"
         self.answers = []
         self.requests = []  # (path, lower-case headers, JSON body)
+        self.hung_up = threading.Event()  # Set if the client closes its connection while it waits for an answer.
 
     def environ(self, **overrides):
         names = {
@@ -67,7 +70,10 @@ def running_stub():
             sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             stub.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}, sent))
             answer = stub.answers.pop(0) if stub.answers else failure(500, code="stub_script_ran_out")
-            time.sleep(answer.delay)
+            if self.client_left(answer.delay):
+                stub.hung_up.set()
+                self.close_connection = True
+                return
             if answer.disconnect:
                 self.close_connection = True
                 return
@@ -86,6 +92,14 @@ def running_stub():
                     time.sleep(answer.drip)
             except OSError:  # The client gave up, which the timeout tests expect.
                 self.close_connection = True
+
+        def client_left(self, seconds):
+            """Wait this long, or until the client closes the connection."""
+            readable, _, _ = select.select([self.connection], [], [], seconds)
+            try:
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
 
         def log_message(self, *args):
             pass

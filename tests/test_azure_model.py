@@ -305,6 +305,14 @@ def test_timeout_bounds_the_whole_call(make_model, answers, limit, at_most, atte
     assert error.metadata.attempts == attempts
 
 
+def test_a_timeout_closes_the_connection(stub, make_model):
+    """Otherwise the provider keeps working on a reply that nobody waits for, and sockets pile up."""
+    model = make_model(Answer(delay=6), TIMEOUT_SECONDS="0.5")
+
+    assert type(fail(model)) is ModelTimeoutError
+    assert stub.hung_up.wait(2)
+
+
 def test_model_still_works_after_a_timeout(stub, make_model):
     model = make_model(Answer(delay=6), completion("Done."), TIMEOUT_SECONDS="1")
     fail(model)

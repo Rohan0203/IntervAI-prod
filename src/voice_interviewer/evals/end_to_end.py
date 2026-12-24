@@ -36,14 +36,16 @@ from pydantic import ValidationError
 
 from voice_interviewer.base import DomainModel, Id, Text
 from voice_interviewer.conduct import close_session, create_session, take_step
-from voice_interviewer.config import ConfigError, load_model_settings
+from voice_interviewer.config import ConfigError, ModelSettings, load_model_settings
 from voice_interviewer.draft import PROMPT_VERSION as DRAFT_PROMPT
 from voice_interviewer.draft import Draft, NoAnalysis, prepare_draft, render_draft
 from voice_interviewer.evals.dataset import Case, Dataset, DatasetError, FlowInput, ScriptedAnswer, load_dataset
 from voice_interviewer.evals.draft_check import check_words, citation_doubts, statement_texts
-from voice_interviewer.evals.run import now, print_safe, run_metadata
+from voice_interviewer.evals.report import RunMetrics, describe_metrics, measure, now, run_metadata, write_report
+from voice_interviewer.evals.run import print_safe
 from voice_interviewer.interviewer import PROMPT_VERSION as INTERVIEW_PROMPT
 from voice_interviewer.interviewer import Limits
+from voice_interviewer.metrics import CaseCall
 from voice_interviewer.model.fake import FakeModel
 from voice_interviewer.model.interface import (
     CallMetadata,
@@ -62,6 +64,7 @@ from voice_interviewer.store import InMemorySessionStore
 
 AUTOMATED_APPROVER = "AUTOMATED APPROVER OF A SYNTHETIC TEST RUN - NO PERSON HAS READ THIS PLAN"
 STAGES = ("plan", "approval", "interview", "draft", "checks")
+PROMPTS = {"plan": PLAN_PROMPT, "interview": INTERVIEW_PROMPT, "draft": DRAFT_PROMPT}
 LIMITS = Limits(max_model_calls=40)
 _USER = "synthetic-run"
 _TEXT_NOTE = "This contains what was said in the interviews. Treat it like a transcript, and do not commit or share it."
@@ -83,6 +86,7 @@ class FlowResult:
     scripted_fake: bool  # Whether the fake was chosen as the source of replies, even if it gave none.
     models: list[str]
     calls: dict[str, dict[str, int]]  # For each stage, its model calls and how many of them failed.
+    call_details: list[CaseCall]
     answers: int
     end_reason: str | None
     coverage: dict[str, str]
@@ -93,6 +97,7 @@ class FlowReport:
     metadata: dict[str, Any]
     counts: dict[str, int]
     stage_counts: dict[str, dict[str, int]]
+    metrics: RunMetrics
     results: list[FlowResult]
 
 
@@ -126,8 +131,11 @@ def run_case(case: Case, model: TextModel, *, scripted: bool) -> tuple[FlowResul
     """Run one case as far as it gets. A failed interview still gets a draft from what was recorded."""
     stages = dict.fromkeys(STAGES, "not_run")
     reasons: list[str] = []
-    calls: list[tuple[str, CallMetadata, bool]] = []  # Stage, details and whether it failed.
+    calls: list[CaseCall] = []
     record = draft = None
+
+    def called(stage: str, metadata: CallMetadata, error: str | None) -> None:
+        calls.append(CaseCall(stage=stage, prompt_version=PROMPTS[stage], error=error, metadata=metadata))
 
     def failed(stage: str, error: BaseException) -> None:
         stages[stage] = "fail" if isinstance(error, InvalidOutputError) else "error"
@@ -136,17 +144,18 @@ def run_case(case: Case, model: TextModel, *, scripted: bool) -> tuple[FlowResul
     try:
         proposal = prepare_plan(case.input.job_text, case.input.mode, model)
         stages["plan"] = "ok"
-        calls.append(("plan", proposal.call, False))
+        called("plan", proposal.call, None)
     except Exception as error:  # Any failure is recorded, never hidden.
         failed("plan", error)
         if isinstance(error, ModelError):
-            calls.append(("plan", error.metadata, True))
+            called("plan", error.metadata, type(error).__name__)
     else:
         approved = approve_automatically(proposal.plan)
         stages["approval"] = "automated"
         candidate = ScriptedCandidate(case.input)
         record, error = _hold_interview(approved, candidate, model)
-        calls += [("interview", call.metadata, call.error is not None) for call in record.calls]
+        for call in record.calls:
+            called("interview", call.metadata, call.error)
         stages["interview"] = "ok"
         if error:
             failed("interview", error)
@@ -162,7 +171,7 @@ def run_case(case: Case, model: TextModel, *, scripted: bool) -> tuple[FlowResul
                 stages["draft"] = "fail" if missing.error == InvalidOutputError.__name__ else "error"
                 reasons.append(f"draft: {missing.error}: {missing.detail}")
             if draft.call:
-                calls.append(("draft", draft.call, missing is not None))
+                called("draft", draft.call, missing.error if missing else None)
             if stages["interview"] == "ok":
                 problems = _check(case, candidate, record, draft)
                 stages["checks"] = "fail" if problems else "ok"
@@ -176,14 +185,15 @@ def run_case(case: Case, model: TextModel, *, scripted: bool) -> tuple[FlowResul
         stages=stages,
         reasons=reasons,
         scripted_fake=scripted,
-        models=sorted({f"{call.provider} / {call.deployment}" for _, call, _ in calls}),
+        models=sorted({f"{call.metadata.provider} / {call.metadata.deployment}" for call in calls}),
         calls={
             stage: {
-                "calls": sum(where == stage for where, _, _ in calls),
-                "failed": sum(where == stage and bad for where, _, bad in calls),
+                "calls": sum(call.stage == stage for call in calls),
+                "failed": sum(call.stage == stage and call.error is not None for call in calls),
             }
-            for stage in ("plan", "interview", "draft")
+            for stage in PROMPTS
         },
+        call_details=calls,
         answers=len(draft.answers) if draft else 0,
         end_reason=(record.end_reason or record.status) if record else None,
         coverage=record.session.coverage() if record else {},
@@ -241,10 +251,11 @@ def run_flow(
     source: str,
     *,
     scripted: bool,
+    settings: ModelSettings | None = None,
     on_result: Callable[[Case, FlowResult, SessionRecord | None, Draft | None], None] | None = None,
 ) -> FlowReport:
     """Run every case. `source` says where the replies come from, and `scripted` whether that is the fake."""
-    started_at = now()
+    metadata = run_metadata(dataset, "end-to-end", PROMPTS, settings)
     results = []
     for case in dataset.cases:
         result, record, draft = run_case(case, model_for(case), scripted=scripted)
@@ -252,17 +263,24 @@ def run_flow(
         if on_result:
             on_result(case, result, record, draft)
     outcomes = Counter(result.outcome for result in results)
+    stage_counts = {stage: dict(Counter(result.stages[stage] for result in results)) for stage in STAGES}
     return FlowReport(
-        metadata=run_metadata(dataset, "end-to-end", started_at)
+        metadata=metadata
         | {
+            "finished_at": now(),
             "replies_from": source,
             "scripted_fake": scripted,
             "plan_approval": {"approved_by": AUTOMATED_APPROVER, "by_a_person": False},
-            "prompt_versions": {"plan": PLAN_PROMPT, "interview": INTERVIEW_PROMPT, "draft": DRAFT_PROMPT},
             "limits": asdict(LIMITS),
         },
         counts={outcome: outcomes[outcome] for outcome in ("pass", "fail", "error")},
-        stage_counts={stage: dict(Counter(result.stages[stage] for result in results)) for stage in STAGES},
+        stage_counts=stage_counts,
+        metrics=measure(
+            [(result.behavior, result.outcome) for result in results],
+            [call for result in results for call in result.call_details],
+            scripted=scripted,
+            stages=stage_counts,
+        ),
         results=results,
     )
 
@@ -312,6 +330,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.include_text and not args.report:
         parser.error("--include-text needs --report")
 
+    settings = None
     try:
         dataset = load_dataset(args.dataset)
         if dataset.task != "end_to_end":
@@ -320,7 +339,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_for = load_fake_replies(args.fake_replies, dataset)
             source = f"SCRIPTED FAKE: {args.fake_replies.name}"
         else:
-            configured = create_model(load_model_settings(os.environ))
+            settings = load_model_settings(os.environ)
+            configured = create_model(settings)
             model_for, source = lambda case: configured, "configured model"
     except (DatasetError, ConfigError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -336,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.show_output:
             print_safe(texts[case.id])
 
-    report = run_flow(dataset, model_for, source, scripted=scripted, on_result=keep)
+    report = run_flow(dataset, model_for, source, scripted=scripted, settings=settings, on_result=keep)
     fake = "[SCRIPTED FAKE] " if scripted else ""
     for result in report.results:
         stages = ", ".join(f"{stage} {outcome}" for stage, outcome in result.stages.items())
@@ -346,14 +366,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     for stage, counts in report.stage_counts.items():
         print_safe(f"stage {stage}: {counts}")
     print_safe(f"{fake}{report.counts} dataset={dataset.name} v{dataset.version} split={dataset.split}")
+    for line in describe_metrics(report.metrics):
+        print_safe(line)
     if fake:
         print_safe("Scripted replies show that the parts work together. They say nothing about a model's quality.")
     if args.report:
-        saved = asdict(report)
+        extra = {}
         if args.include_text:
-            saved["interview_text"] = {"note": _TEXT_NOTE, "cases": {id: text.split("\n") for id, text in texts.items()}}
+            extra["interview_text"] = {"note": _TEXT_NOTE, "cases": {id: text.split("\n") for id, text in texts.items()}}
         try:
-            args.report.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+            write_report(args.report, report, **extra)
         except OSError as error:
             print(f"error: cannot write report {args.report}: {error}", file=sys.stderr)
             return 2

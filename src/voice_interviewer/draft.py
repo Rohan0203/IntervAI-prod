@@ -88,7 +88,7 @@ _PLAIN_VERDICT = re.compile(
             r"|against|to)\s+)*(?:(?:hire|hiring|reject|rejecting|shortlist|recommend)\s+" + _WHOM + r"\b"
             r"|(?:hire|hiring|reject)\s*$)",
             # They are a good fit for this role. Not qualified for the position. This is a strong hire.
-            r"(?:(?:this|it|" + _WHO + r")\s+(?:is|are|would\s+be|seems?|looks?)\s+)?" + _LEVEL
+            r"(?:(?:this|" + _WHO + r")\s+(?:is|are|would\s+be|seems?|looks?)\s+)?" + _LEVEL
             + r"(?:(?:hire|no-hire|candidate|applicant)" + _ROLE + r"?\s*$"
             r"|(?:fit|match|suited|suitable|unsuitable|qualified|unqualified|ready|recommended)" + _ROLE + ")",
             _WHO + r"\s+(?:is|are)\s+" + _LEVEL + r"recommended\s*$",
@@ -102,10 +102,11 @@ _PLAIN_VERDICT = re.compile(
 )
 # Words a verdict would use, anywhere. The work can be described with them too, so they are pointed out, not refused.
 _POSSIBLE_VERDICT = re.compile(
-    r"\b(?:hire|hiring|be\s+hired|reject(?:ed|ing)?|shortlist\w*|recommends?|recommending|(?:is|are)\s+\w*\s*recommended"
+    r"\b(?:hire|hiring|be\s+hired|reject(?:ed|ing)?|shortlist\w*|recommends?|recommending|(?:is|are)\s+(?:\w+\s+)?recommended"
     r"|suitable|unsuitable|qualified|unqualified|scored?|rating|rated|next\s+round|offer\s+(?:them|him|her)"
     r"|(?:strong|weak|good|great|excellent|ideal|perfect|poor|top|best|outstanding)\s+(?:candidate|applicant)"
-    r"|\d+\s+out\s+of\s+(?:5|10|100|five|ten))\b|(?<![\d/.])\d+(?:\.\d+)?\s*/\s*(?:5|10|100)(?![\d/])",
+    r"|it\s+(?:is|would\s+be|seems?|looks?)\s+(?:\w+\s+){0,4}(?:fit|match|suited|ready)" + _ROLE
+    + r"|\d+\s+out\s+of\s+(?:5|10|100|five|ten))\b|(?<![\d/.])\d+(?:\.\d+)?\s*/\s*(?:5|10|100)(?![\d/])",
     re.IGNORECASE,
 )
 _ONLY_A_SCORE = re.compile(r"([^:\d]+):?\s*\d+(?:\.\d+)?\s*(?:/|out\s+of)\s*\d+\.?")

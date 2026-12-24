@@ -11,6 +11,7 @@ candidate, and everything from plan to draft is run. `load_dataset` validates th
 whole file and reports every problem.
 """
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -226,6 +227,7 @@ class Case:
     notes: str
     input: CaseInput | Session | PlanCaseInput | SessionRecord | FlowInput
     expected: Expected | MoveExpected | PlanExpected | DraftExpected | FlowExpected
+    content_hash: str  # Of the whole case as it is in the file.
 
 
 @dataclass(frozen=True)
@@ -235,6 +237,15 @@ class Dataset:
     split: str
     cases: tuple[Case, ...]
     task: str
+
+    @property
+    def content_hash(self) -> str:
+        """Changes with any change to a case, also if the version was not raised. The order does not matter."""
+        return _hash([self.task, *sorted(case.content_hash for case in self.cases)])
+
+
+def _hash(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def load_dataset(path: Path | str) -> Dataset:
@@ -291,7 +302,7 @@ def _parse_case(raw: Any, task: str | None, where: str, problems: list[str]) -> 
     raw_input = read_field(raw, "input", dict, where, problems) or {}
     raw_expected = read_field(raw, "expected", dict, where, problems) or {}
     case_input, expected = parse(raw_input, raw_expected, where, problems)
-    return Case(case_id or "", behavior or "", notes or "", case_input, expected)
+    return Case(case_id or "", behavior or "", notes or "", case_input, expected, _hash(raw))
 
 
 def _parse_interview_step(
