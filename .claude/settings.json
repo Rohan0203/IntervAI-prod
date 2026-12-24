@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Edit(/voice-interviewer/**)",
+      "Edit(/voice-interviewer-plan/**)",
+      "Edit(/PROJECT-STATE.md)",
+      "Bash(.venv/Scripts/python.exe -m pytest:*)",
+      "Bash(.venv/Scripts/python.exe -m voice_interviewer:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)"
+    ],
+    "deny": [
+      "Bash(git push:*)",
+      "PowerShell(git push:*)",
+      "Read(/voice-interviewer/.env)"
+    ]
+  }
+}

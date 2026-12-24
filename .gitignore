@@ -1,21 +1,9 @@
-.venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-build/
-dist/
+# Personal and machine-local settings
+/CLAUDE.local.md
+/.claude/settings.local.json
+/.vscode/
 
-# Local configuration and secrets
+# Secrets
 .env
 .env.*
 !.env.example
-
-# Local evaluation reports
-report.json
-*-report.json
-
-# Local metrics store
-.metrics/
-mlruns/
-mlflow.db*

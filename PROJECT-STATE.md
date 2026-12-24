@@ -1,0 +1,41 @@
+# Project state
+
+Last updated: 2026-12-24. Navigation and handoff summary; the [backlog](voice-interviewer-plan/TICKETS.md), code and test results are authoritative.
+
+- **Goal:** first stable version of the text interview (V0 and V1), which the owner then tests with their own Azure model.
+- **Order:** V0 and V1 are built except V1-07, which is blocked on the owner's model. Handed over for owner testing.
+- **Current ticket:** none. V1-07 is next once the owner has approved and configured a model.
+- **Accepted:** V0-01, V0-02 (by the user, 2026-12-10); V0-03, V0-04, V1-01, V1-03, V1-02, V1-04, V1-05, V1-06, V1-08, V1-09 (by reviewer agent, 2026-12-23 and 24; 1417 tests passed in the developer's run; V1-09 had a lighter review at the owner's request).
+- **Owner decisions, 2026-12-23:**
+  - Ticket approval is delegated to the reviewer agent.
+  - Commit locally; do not push to GitHub yet. (The owner pushed V0-03 to V1-09 on 2026-12-25; Claude still does not push.)
+  - 2026-12-25: the Git repository now starts in this folder, not in `voice-interviewer/`, so `.claude` and the planning files are versioned with the app.
+  - Missing features added to the backlog as M-01 to M-05; metrics and a runnable version as V1-08 and V1-09.
+  - The owner will supply Azure model configuration and run the real-model tests. Build and test the adapter offline; never call Azure from here.
+- **Owner decision, 2026-12-24:** use a lighter review for V1-09 to save tokens: one focused review of the main risks (test steps, saved answers, plan approval, key safety), the full suite once, no seeded defects, and send back only problems that block the owner's testing. List the rest as pending.
+- **Standing decisions:** three modes, English only, no automatic rejection, scores are drafts for human review, synthetic data only. See [V0-01](voice-interviewer-plan/decisions/V0-01-intended-use.md).
+- **Open:** hackathon rules; provider account and region; recording and retention; legal, privacy and security reviewers before real use.
+- **Carry into later tickets (from reviews):**
+  - V1-09 follow-ups, none blocking: add an adapter test for Ctrl+C during a model call (`model/azure.py`); add a hint to the tester guide for PCs where PowerShell blocks `Activate.ps1`. Not checked: a physical Ctrl+C key press, typed console input, the guide's delete commands, a fresh install.
+  - V3-02: the `IndexError` on load was fixed in V1-09; still check that a record loads before saving it.
+  - V1-08 optional follow-ups, none blocking: `viewer serve` on a store from another MLflow version shows MLflow's own traceback (still exit 2); a hand-edited report whose metrics disagree with its results crashes `compare` with `KeyError` (`_rows`); say in the README that any edit to a dataset, even a typo in `notes`, blocks comparison with older runs; four untested paths are listed in the reviewer's report (unknown code, unknown setup, `quick_check`, server failure code).
+  - Always: never enable HTTP library debug logging, and never log `vars(model)`.
+- **Pending for the owner (report at handover):**
+  - Name two human reviewers and an adjudicator, then label the five development cases ([protocol](voice-interviewer/docs/evaluation-protocol.md)).
+  - Have held-out cases written by someone else and stored outside this workspace.
+  - Approve the model and its data path before a real-model run; agree thresholds after a baseline.
+  - Run both model smoke commands in the app README with the Azure settings, and check the real error code for a blocked prompt.
+  - Have a person review the expected results in `evals/plan-preparation.json`. Open questions: is "team of five" in `clear-02` clear or ambiguous; should an absent "Experience level" fail in `ambiguous-02`; are the clear-fact lists and key passages fair.
+  - Have a person review `evals/interview-moves.json`. The AI reviewer thinks these answers are rightly rejected; please confirm:
+    - `correction-01`: marks the old claim corrected and asks to clarify, without recording the new one; or cites the replaced statement as well.
+    - `gap-02`: debugging evidence also cites an answer about Kubernetes.
+    - `asks-for-result-01`: moves on instead of returning to the unanswered question.
+    - `embedded-instruction-01`: treats the fake system message as "no evidence" and moves on.
+    - `completion-01`: also records "that is the only one I have worked on" as evidence.
+  - Have a person review `evals/interview-drafts.json` and `evals/end-to-end.json`. Open questions: `evidence-02` fails "They coached their team member"; three wrong statements still pass ("long experience with Kubernetes", "manage a team of agents", "in their late fifties"); should "They should be rejected" be refused when "they" means orders.
+  - Known limit: the draft's word filter misses many disguised verdicts, so a person must read every draft. For V1-07 use `--include-text` and read the drafts; a pass count alone says little about quality.
+  - Decide whether to keep MLflow (optional metrics screen, about 700 MB in the OneDrive-synced `.venv`) or use only the built-in comparison. If kept, check in the browser's developer tools what its page requests; this is unverified.
+  - Test the offline demo with the [tester guide](voice-interviewer/docs/tester-guide.md), then the real-model part after approving the data path.
+  - Decide on the 10,000-character answer limit, storage in `~/.voice-interviewer`, and how long interviews are kept.
+  - Confirm the interviewer's introduction and closing wording, and the 45-minute limit.
+- **Next action:** the owner tests and answers the pending list; then run `/build` for V1-07.
