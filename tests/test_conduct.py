@@ -15,6 +15,7 @@ from voice_interviewer.conduct import (
     close_session,
     create_session,
     resume_session,
+    skip_answer,
     take_step,
 )
 from voice_interviewer.interviewer import PROMPT_VERSION, Limits
@@ -38,10 +39,10 @@ class Interview:
     """One session of `user-1`, with a clock that moves only when told to."""
 
     def __init__(self, *script, limits=Limits(), model=None):
-        self.store, self.limits = InMemorySessionStore(), limits
+        self.store = InMemorySessionStore()
         self.model = model or FakeModel(script)
         self.now = datetime(2026, 12, 24, 9, 0, tzinfo=UTC)
-        self.id = create_session(self.store, "user-1", approved_plan(), clock=self.clock).session.id
+        self.id = create_session(self.store, "user-1", approved_plan(), limits=limits, clock=self.clock).session.id
 
     def clock(self):
         return self.now
@@ -52,7 +53,7 @@ class Interview:
     def step(self, request_id, answer=None, *, user="user-1", session_id=None, model=None):
         return take_step(
             self.store, model or self.model, user_id=user, session_id=session_id or self.id, request_id=request_id,
-            answer=answer, limits=self.limits, clock=self.clock,
+            answer=answer, clock=self.clock,
         )  # fmt: skip
 
     def close(self, how, user="user-1"):
@@ -394,7 +395,7 @@ def test_a_session_that_ended_before_its_first_question_opens_normally_after_a_r
 
 
 @pytest.mark.parametrize("how", ["candidate_stopped", "abandoned", "failed"])
-def test_an_answer_the_content_filter_always_blocks_can_only_be_left_unread(how):
+def test_a_blocked_answer_stays_unread_when_the_interview_ends(how):
     interview = Interview(OPENING, ContentFilterError, ContentFilterError)
     interview.step("r1")
     for _ in range(2):
@@ -408,6 +409,58 @@ def test_an_answer_the_content_filter_always_blocks_can_only_be_left_unread(how)
     assert ended.unread_answers() == ("t2",)
     assert interview.said == ["A blocked answer."]
     assert [call.error for call in ended.calls] == [None, "ContentFilterError", "ContentFilterError"]
+
+
+def test_a_blocked_answer_can_be_skipped_and_is_never_sent_again_or_judged():
+    interview = Interview(OPENING, ContentFilterError, FOLLOW_UP)
+    interview.step("r1")
+    with pytest.raises(ContentFilterError):
+        interview.step("r2", "A blocked answer.")
+
+    skipped = skip_answer(interview.store, "user-1", interview.id, clock=interview.clock)
+    assert "could not read" in skipped.turn.text and skipped.turn.asks_about == ("debugging",)
+    interview.step("r3", "The same in other words.")
+
+    record = interview.record
+    assert "A blocked answer." not in interview.model.requests[-1].messages[1].content
+    assert "The same in other words." in interview.model.requests[-1].messages[1].content
+    assert interview.said[0] == "A blocked answer."
+    assert record.unread_answers() == record.set_aside() == ("t2",)
+    assert (record.steps[1].action, record.gaps(), record.session.evidence) == (None, {}, ())
+    assert len(record.calls) == 3  # Skipping made no call.
+
+
+def test_an_answer_that_was_skipped_cannot_be_cited():
+    interview = Interview(OPENING, ContentFilterError, RECORD, RECORD)  # Both cite t2.
+    interview.step("r1")
+    with pytest.raises(ContentFilterError):
+        interview.step("r2", "A blocked answer.")
+    skip_answer(interview.store, "user-1", interview.id)
+
+    with pytest.raises(InvalidOutputError, match="answer 't2' was never read"):
+        interview.step("r3", "Other words.")
+
+
+def test_only_an_answer_that_waits_can_be_skipped():
+    interview = Interview(ModelTimeoutError, OPENING)
+    with pytest.raises(ModelTimeoutError):
+        interview.step("r1")
+    for _ in range(2):
+        with pytest.raises(SessionStateError, match="no answer is waiting"):
+            skip_answer(interview.store, "user-1", interview.id)
+        interview.step("r1")
+
+
+def test_an_answer_that_is_too_long_is_kept_and_a_shorter_one_is_asked_for():
+    interview = Interview(OPENING, FOLLOW_UP, limits=Limits(max_answer_chars=20))
+    interview.step("r1")
+
+    assert "longer than 20 characters" in interview.step("r2", "x" * 21).turn.text
+    assert interview.record.unread_answers() == ("t2",)
+    interview.step("r3", "y" * 20)
+    assert "x" * 21 not in interview.model.requests[-1].messages[1].content
+    assert interview.said[0] == "x" * 21
+    assert interview.record.limits == Limits(max_answer_chars=20)
 
 
 def test_a_completed_interview_cannot_be_resumed():

@@ -14,7 +14,7 @@ from typing import Annotated, Literal, Self
 from pydantic import AwareDatetime, Field, model_validator
 
 from voice_interviewer.base import ACTIONS, DomainModel, Id, duplicates, raise_problems
-from voice_interviewer.interviewer import LimitReason, ModelEndReason, Progress
+from voice_interviewer.interviewer import LimitReason, Limits, ModelEndReason, Progress
 from voice_interviewer.model.interface import CallMetadata
 from voice_interviewer.plan import ApprovedPlan, require_approved
 from voice_interviewer.session import Evidence, Session, Turn
@@ -46,7 +46,8 @@ class Step(DomainModel):
     """One request: the candidate's answer, if any, and the interviewer's reply once there is one.
 
     `answer_read` says whether the model read the answer for evidence. It stays
-    False if a limit ended the interview. `action` and `competency_id` are the
+    False if a limit ended the interview, or if the answer was too long or was
+    left unread because no reply to it could be had. `action` and `competency_id` are the
     interviewer's judgement of the answer, as in `Move`.
     """
 
@@ -92,6 +93,7 @@ class SessionRecord(DomainModel):
     history: Annotated[tuple[StatusChange, ...], Field(min_length=1)]
     steps: tuple[Step, ...]
     calls: tuple[CallRecord, ...]
+    limits: Limits  # What this interview was started with. They stay the same.
 
     @model_validator(mode="after")
     def _is_consistent(self) -> Self:
@@ -151,6 +153,11 @@ class SessionRecord(DomainModel):
         """Candidate turns that no model has read for evidence, so a correction in them was not applied."""
         return tuple(step.answer_turn for step in self.steps if step.answer_turn is not None and not step.answer_read)
 
+    def set_aside(self) -> tuple[str, ...]:
+        """Unread answers that the interview went on without. An answer that still waits for a reply is not one."""
+        waiting = self.waiting()
+        return tuple(id for id in self.unread_answers() if waiting is None or id != waiting.answer_turn)
+
     def gaps(self) -> dict[str, str]:
         """Competencies the interviewer left because the candidate had nothing to offer, and the latest such answer.
 
@@ -201,6 +208,8 @@ class SessionRecord(DomainModel):
             problems.append("the owner cannot change")
         if new.id != old.id or new.approved_plan != old.approved_plan:
             problems.append("the session id and approved plan cannot change")
+        if self.limits != before.limits:
+            problems.append("the limits cannot change")
         for name, was, now in (
             ("turns", old.turns, new.turns),
             ("history", before.history, self.history),
@@ -218,7 +227,9 @@ class SessionRecord(DomainModel):
             raise SessionStateError("; ".join(problems))
 
 
-def new_record(*, session_id: str, owner_id: str, approved_plan: ApprovedPlan, at: datetime) -> SessionRecord:
+def new_record(
+    *, session_id: str, owner_id: str, approved_plan: ApprovedPlan, at: datetime, limits: Limits = Limits()
+) -> SessionRecord:
     """Version 1 of a session. Raises `PlanNotApprovedError` if the plan is not approved."""
     return SessionRecord(
         owner_id=owner_id,
@@ -227,6 +238,7 @@ def new_record(*, session_id: str, owner_id: str, approved_plan: ApprovedPlan, a
         history=(StatusChange(status="created", end_reason=None, at=at),),
         steps=(),
         calls=(),
+        limits=limits,
     )
 
 
@@ -235,6 +247,8 @@ def _can_follow(history: tuple[StatusChange, ...], status: Status) -> bool:
         return status == "created"
     last = history[-1]
     if last.status in _ENDED:
+        if len(history) < 2:  # Only in a damaged file: a history starts with created.
+            return False
         return last.end_reason in (None, "candidate_stopped") and status == history[-2].status
     return status in _ENDED or (last.status == "created" and status == "in_progress")
 

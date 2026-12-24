@@ -4,7 +4,9 @@ An AI interviewer that runs an adaptive interview from an approved plan and prod
 
 Planned modes: applicant screening, client-interview preparation and resume practice. Scores are unvalidated drafts until the evaluation work is done.
 
-**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02), the text interviewer's next move (V1-04), the session store (V1-05), the draft report with an end-to-end run (V1-06), and metrics for evaluation runs (V1-08). Sessions are kept in memory only and are lost when the process ends. Plan preparation, the interviewer and the draft have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no durable storage, sign-in, command to hold an interview, speech provider, service or UI yet.
+**Status:** project skeleton (V0-02), evaluation harness (V0-03), human labelling workflow (V0-04), the plan and session data models (V1-01), the text model adapter (V1-03), plan preparation from a job text (V1-02), the text interviewer's next move (V1-04), the session store (V1-05), the draft report with an end-to-end run (V1-06), metrics for evaluation runs (V1-08), and commands to try it all in a terminal (V1-09). The commands keep plans and interviews as files for one person on one computer. Plan preparation, the interviewer and the draft have only been run with a scripted fake and a local stub, so nothing is known yet about their quality. The Azure adapter has only been tested against a local stub, never a real deployment. No person has labelled any case yet. It has no storage for a service, sign-in, speech provider or web UI yet.
+
+**To try it, follow the [tester guide](docs/tester-guide.md).** It starts with an offline demo.
 
 ## Setup
 
@@ -17,6 +19,26 @@ python -m pip install -e ".[dev]"
 ```
 
 On macOS or Linux, activate with `source .venv/bin/activate`. To use or test the Azure adapter, install `".[dev,azure]"` instead. The optional [local viewer](#look-at-runs-in-a-browser) needs `metrics` as well: `".[dev,azure,metrics]"`.
+
+## Try it in a terminal
+
+```powershell
+python -m voice_interviewer plan docs/demo-job.txt --demo
+```
+
+| Command | Does |
+| --- | --- |
+| `check` | Checks the settings without calling the model. Never shows the key |
+| `plan JOB_FILE [--demo] [--mode MODE]` | Prepares a plan, shows it and saves it unapproved |
+| `approve PLAN` | Shows the plan and asks for a name and the word `approve` |
+| `interview PLAN` | Holds an interview from an approved, unchanged plan |
+| `resume INTERVIEW` | Goes on with one that was stopped, left or cut off |
+| `report INTERVIEW` | Shows the draft and the metrics. Makes the draft the first time |
+| `list` | Shows what is stored |
+
+- `--demo` is given once. Whatever follows from a demo plan uses the script, is named `demo-...` and says `SCRIPTED DEMO`.
+- Files are in `.voice-interviewer` in your home folder, or in `VOICE_INTERVIEWER_DATA_FOLDER`. They hold what was said.
+- Exit codes: 0 done, 1 not done, such as a failed call or a plan that was not approved, 2 the command cannot be used like this.
 
 ## Test
 
@@ -36,7 +58,7 @@ python -m voice_interviewer.evals.run --dataset evals/interview-core.json --subj
 - Each case comes out as `pass`, `fail` (wrong or malformed output, including `InvalidOutputError` from a model) or `error` (the subject raised any other exception or tried to exit, so the case says nothing about quality).
 - Exit codes: 0 all passed, 1 any failure, 2 any error, broken setup or unwritable report.
 - `always-follow-up` is a deliberately naive baseline and is expected to fail most cases. Use `--subject module:function` to evaluate any other callable.
-- When you change cases, increase the dataset `version`.
+- When you change cases, increase the dataset `version`. Any edit to a dataset's cases, even a typo in `notes`, blocks the comparison with older runs.
 - Each dataset declares a `split`: `development` or `held_out`. The current cases are development cases.
 
 ### Evaluate plan preparation
@@ -209,7 +231,8 @@ result.record.ended                                       # True once the interv
 
 - **Each answer needs a new `request_id`.** Sending the same request again returns the stored reply. The same id with a different answer raises `RequestMismatchError`.
 - **If the model fails,** `take_step` raises the `ModelError`. The answer is kept and only the calls are added. Send the same request again to continue, which helps with a passing problem such as a timeout. `record.waiting()` names the request that has no reply yet. Until it has one, another answer raises `SessionStateError`.
-- **If an answer can never get a reply,** for example because the provider's content filter always blocks it (`ContentFilterError`), sending it again does not help, and a rephrased answer is refused. For now the only way out is to end the interview with `close_session`. The answer is then listed in `record.unread_answers()`.
+- **If an answer can never get a reply,** for example because the provider's content filter always blocks it (`ContentFilterError`), sending it again does not help, and a rephrased answer is refused. Call `skip_answer(store, user_id, session_id)`: without a model call, the interviewer says that it could not read the answer and asks for other words or another topic. The answer is kept, listed in `record.unread_answers()`, never sent again and never judged.
+- **Limits** are given once, with `create_session(..., limits=Limits(...))`. They are stored in `record.limits` and cannot change.
 - **Ownership:** every operation takes the acting user's id. A session that belongs to someone else raises the same `SessionNotFoundError` as one that does not exist. This is not a sign-in: the code trusts the id it is given.
 - **Two requests at once:** no lock is held during a model call. If the same request is running twice, both call the model, one reply is stored, both callers get it, and both calls are counted.
 
@@ -291,6 +314,7 @@ move.end_reason          # None while the interview goes on
 | `max_model_calls` | 150 | Calls in one interview, including corrections and failed calls |
 | `max_context_chars` | 100,000 | Size of one request. No turn is ever dropped to fit |
 | `max_corrections` | 1 | Second chances for an invalid move. 0 turns them off |
+| `max_answer_chars` | 10,000 | A longer answer is kept but not read, and the interviewer asks for a shorter one |
 
 The defaults are starting points, not measured values. The time must be a finite number and the others whole numbers, so a limit cannot be switched off with infinity.
 
@@ -365,7 +389,11 @@ src/voice_interviewer/   application package
   interviewer.py         the interviewer's next move, its rules and limits
   record.py              what is kept about a session, its lifecycle and what may change
   store.py               session store interface and the in-memory store
-  conduct.py             create a session, take a step, close and resume
+  conduct.py             create a session, take a step, skip an answer, close and resume
+  cli.py                 the commands of `python -m voice_interviewer`
+  terminal.py            holds an interview in a terminal
+  files.py               plans, interviews and drafts as files on this computer
+  demo.py                scripted replies for the demo
   draft.py               the draft report: facts, checked analysis and the review text
   metrics.py             summary of model calls: failures, latency and tokens
   model/interface.py     text model interface, results and errors
@@ -383,7 +411,7 @@ src/voice_interviewer/   application package
   evals/compare.py       compares saved reports
   evals/viewer.py        shows saved reports in MLflow, on this machine only
   evals/labels.py        labelling sheets, reviewer agreement and adjudication
-docs/                    evaluation protocol
+docs/                    tester guide, demo job text and evaluation protocol
 evals/                   versioned synthetic datasets
 tests/                   automated tests
 ```

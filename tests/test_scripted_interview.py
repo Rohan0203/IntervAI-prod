@@ -108,13 +108,15 @@ def play():
     script = [text for _, text in SCRIPT]
     model = FakeModel([*script[:FAILS_AT], ModelTimeoutError, *script[FAILS_AT:]])
     store = InMemorySessionStore()
-    session_id = create_session(store, "user-1", plan, clock=lambda: START).session.id
+    session_id = create_session(
+        store, "user-1", plan, limits=Limits(max_seconds=len(SCRIPT) * 60), clock=lambda: START
+    ).session.id
 
     for minute, answer in enumerate([*(answer for answer, _ in SCRIPT), LAST_ANSWER]):
         def send():
             return take_step(
                 store, model, user_id="user-1", session_id=session_id, request_id=f"r{minute}", answer=answer,
-                limits=Limits(max_seconds=len(SCRIPT) * 60), clock=lambda: START + timedelta(minutes=minute),
+                clock=lambda: START + timedelta(minutes=minute),
             )  # fmt: skip
 
         if minute == FAILS_AT:

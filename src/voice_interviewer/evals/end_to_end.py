@@ -206,13 +206,13 @@ def _hold_interview(
 ) -> tuple[SessionRecord, Exception | None]:
     """The record of the ended interview, and the error if it could not go on. The call limit makes sure it ends."""
     store = InMemorySessionStore()
-    session_id = create_session(store, _USER, approved).session.id
+    session_id = create_session(store, _USER, approved, limits=LIMITS).session.id
     names = {item.id: item.name for item in approved.plan.competencies}
     answer, number = None, 1
     try:
         while True:
             step = take_step(
-                store, model, user_id=_USER, session_id=session_id, request_id=f"r{number}", answer=answer, limits=LIMITS
+                store, model, user_id=_USER, session_id=session_id, request_id=f"r{number}", answer=answer
             )
             if step.record.ended:
                 return step.record, None

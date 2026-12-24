@@ -12,6 +12,7 @@ import re
 import threading
 import time
 from collections.abc import Sequence
+from concurrent.futures import wait
 from typing import Any
 
 import openai
@@ -96,7 +97,10 @@ class AzureModel:
         call = _Call(settings)
         future = asyncio.run_coroutine_threadsafe(self._send(body, call), self._loop)
         try:
-            response = future.result(timeout=settings.timeout_seconds)
+            # In short waits, because on Windows Ctrl+C has no effect until a wait ends.
+            while not future.done() and (left := call.seconds_left()) > 0:
+                wait([future], timeout=min(left, 0.2))
+            response = future.result(timeout=0)
         except TimeoutError:
             response = None
         finally:

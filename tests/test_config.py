@@ -1,4 +1,5 @@
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +19,11 @@ def test_rejects_unknown_environment_instead_of_falling_back():
         load_settings({"VOICE_INTERVIEWER_ENV": "prod"})
 
 
+def test_data_is_kept_in_the_home_folder_unless_set():
+    assert load_settings({}).data_folder == Path.home() / ".voice-interviewer"
+    assert load_settings({"VOICE_INTERVIEWER_DATA_FOLDER": "C:/some folder"}).data_folder == Path("C:/some folder")
+
+
 AZURE = {
     "VOICE_INTERVIEWER_MODEL_PROVIDER": "azure",
     "VOICE_INTERVIEWER_MODEL_ENDPOINT": "https://synthetic.openai.azure.com",
@@ -28,6 +34,13 @@ AZURE = {
 
 def with_setting(name, value):
     return AZURE | {f"VOICE_INTERVIEWER_MODEL_{name}": value}
+
+
+@pytest.mark.parametrize("name", ["DEPLOYMENT", "ENDPOINT"])
+def test_a_key_in_the_wrong_setting_is_refused_without_repeating_it(name):
+    with pytest.raises(ConfigError, match=f"{name} contains the API key") as raised:
+        load_model_settings(with_setting(name, "https://synthetic-key-123.example"))
+    assert "synthetic-key-123" not in str(raised.value)
 
 
 def test_model_settings_defaults():

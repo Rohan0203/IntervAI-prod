@@ -1,6 +1,6 @@
 """Application settings read from environment variables.
 
-Nothing here reads a file. The model API key is the only credential; it is held
+Nothing here reads or creates a file. The model API key is the only credential; it is held
 as a `SecretStr`, so printing the settings masks it. Errors name the variable
 and never repeat an endpoint or key.
 """
@@ -8,6 +8,7 @@ and never repeat an endpoint or key.
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import SecretStr
@@ -25,6 +26,7 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Settings:
     environment: str
+    data_folder: Path  # Where the commands keep plans, interviews and drafts.
 
 
 def load_settings(environ: Mapping[str, str]) -> Settings:
@@ -33,7 +35,9 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
         raise ConfigError(
             f"VOICE_INTERVIEWER_ENV must be one of {ENVIRONMENTS}, got {environment!r}"
         )
-    return Settings(environment=environment)
+    # Not in the project: a project folder can be synchronized to a cloud service or committed.
+    folder = environ.get("VOICE_INTERVIEWER_DATA_FOLDER", "").strip()
+    return Settings(environment=environment, data_folder=Path(folder) if folder else Path.home() / ".voice-interviewer")
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,10 @@ def load_model_settings(environ: Mapping[str, str]) -> ModelSettings:
     # An HTTP client's own error for an invalid header value could repeat the key.
     if not re.fullmatch(r"[!-~]+", required["API_KEY"]):
         raise ConfigError(f"{variable('API_KEY')} must contain only printable ASCII characters and no spaces")
+    # Pasted into the wrong setting, the key would be shown and recorded with every call.
+    for name in ("ENDPOINT", "DEPLOYMENT"):
+        if required["API_KEY"] in required[name]:
+            raise ConfigError(f"{variable(name)} contains the API key; put the key only in {variable('API_KEY')}")
     base_url, is_loopback = _parse_endpoint(required["ENDPOINT"], variable("ENDPOINT"))
     reasoning_effort = read("REASONING_EFFORT")
     # The accepted levels differ by model, so the provider checks the exact word.

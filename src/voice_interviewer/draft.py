@@ -460,7 +460,7 @@ def build_messages(facts: Draft, record: SessionRecord) -> list[Message]:
     ]
 
 
-_ENDINGS = {
+ENDINGS = {
     "all_covered": "the interviewer ended it after every competency had come up",
     "candidate_stopped": "the candidate wanted to stop, as the interviewer or application understood it",
     "time_limit": "the time limit was reached",
@@ -512,7 +512,7 @@ def render_draft(draft: Draft) -> str:
         return [f"    ! CHECK: {doubt}" for doubt in draft.doubts(item)] + unread
 
     ending = draft.history[-1]
-    how = _ENDINGS[ending.end_reason or ending.status]
+    how = ENDINGS[ending.end_reason or ending.status]
     resumed = sum(before.status in ("finished", "abandoned", "failed") for before in draft.history[:-1])
     lines = ["DRAFT FOR HUMAN REVIEW - AI-GENERATED, NOT VALIDATED", draft.notice]
     if draft.scripted:

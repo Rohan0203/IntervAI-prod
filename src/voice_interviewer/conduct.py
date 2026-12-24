@@ -7,16 +7,17 @@
     result.record.ended  # True once the interview is over
 
 The answer is stored before the model is called. If the call fails, repeat the
-same request: the answer is not added again.
+same request: the answer is not added again. If it can never get a reply, for
+example because the provider's filter blocks it, `skip_answer` goes on without it.
 """
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal, get_args
+from typing import Literal
 from uuid import uuid4
 
-from voice_interviewer.interviewer import PROMPT_VERSION, LimitReason, Limits, Move, next_move
+from voice_interviewer.interviewer import PROMPT_VERSION, Limits, Move, ask_again, next_move
 from voice_interviewer.model.interface import CallMetadata, InvalidOutputError, ModelError, TextModel
 from voice_interviewer.plan import ApprovedPlan
 from voice_interviewer.record import CallRecord, SessionRecord, SessionStateError, Step, new_record
@@ -41,11 +42,22 @@ def _utc_now() -> datetime:
 
 
 def create_session(
-    store: SessionStore, user_id: str, approved_plan: ApprovedPlan, *, clock: Clock = _utc_now
+    store: SessionStore,
+    user_id: str,
+    approved_plan: ApprovedPlan,
+    *,
+    limits: Limits = Limits(),
+    session_id: str | None = None,
+    clock: Clock = _utc_now,
 ) -> SessionRecord:
-    """Start a record for one interview. The plan stays the same for the whole session."""
-    # A random id, so that a taken id cannot reveal someone else's session.
-    record = new_record(session_id=uuid4().hex, owner_id=user_id, approved_plan=approved_plan, at=clock())
+    """Start a record for one interview. The plan and the limits stay the same for the whole session.
+
+    Leave `session_id` out where several people share a store. A random id
+    cannot reveal someone else's session by being taken.
+    """
+    record = new_record(
+        session_id=session_id or uuid4().hex, owner_id=user_id, approved_plan=approved_plan, at=clock(), limits=limits
+    )
     store.create(user_id, record)
     return record
 
@@ -58,14 +70,14 @@ def take_step(
     session_id: str,
     request_id: str,
     answer: str | None = None,
-    limits: Limits = Limits(),
     clock: Clock = _utc_now,
 ) -> StepResult:
     """Store the candidate's answer, get the interviewer's reply and store that with its evidence.
 
     Leave `answer` out to open the interview. The caller chooses a new
     `request_id` for each answer. Repeating a request returns the stored reply,
-    or tries again if there is none yet.
+    or tries again if there is none yet. An answer over the length limit is
+    kept, but the reply asks for a shorter one and no model reads it.
 
     Raises `SessionNotFoundError`, `RequestMismatchError`, `SessionStateError` if
     the session has ended or waits for another request, `ValueError` for an
@@ -78,7 +90,7 @@ def take_step(
         move = failure = None
         try:
             # No lock is held here. While this step waits, no other can add turns or evidence.
-            move = next_move(record.session, record.progress(clock()), model, limits)
+            move = next_move(record.session, record.progress(clock()), model, record.limits, record.set_aside())
             calls = _call_records(request_id, move.calls[:-1], move.calls[-1:], error=None)
         except ModelError as error:
             failure = error
@@ -89,6 +101,29 @@ def take_step(
         if record.step(request_id).reply_turn is None:
             raise failure or SessionStateError("the session has ended, so the reply was not stored")
     return StepResult(record.turn(record.step(request_id).reply_turn), record)
+
+
+def keep_answer(store: SessionStore, user_id: str, session_id: str, request_id: str, answer: str) -> SessionRecord:
+    """Store an answer without asking for a reply, for a candidate who is leaving. It waits like after a failed call."""
+    return _update(store, user_id, session_id, lambda record: _with_answer(record, request_id, answer))
+
+
+def skip_answer(store: SessionStore, user_id: str, session_id: str, *, clock: Clock = _utc_now) -> StepResult:
+    """Go on without the answer that waits for a reply. No model is called.
+
+    The answer stays in the record as unread, and no later request contains it.
+    The reply asks the candidate to say it in other words or to move on. Raises
+    `SessionStateError` if no answer is waiting.
+    """
+
+    def skip(record: SessionRecord) -> SessionRecord:
+        waiting = record.waiting()
+        if record.ended or waiting is None or waiting.answer_turn is None:
+            raise SessionStateError("no answer is waiting for a reply")
+        return _with_reply(record, waiting.request_id, ask_again(record.session), (), clock())
+
+    record = _update(store, user_id, session_id, skip)
+    return StepResult(record.session.turns[-1], record)
 
 
 def close_session(
@@ -199,7 +234,7 @@ def _with_reply(
     step = step.model_copy(
         update={
             "reply_turn": reply.id,
-            "answer_read": step.answer_turn is not None and move.end_reason not in get_args(LimitReason),
+            "answer_read": step.answer_turn is not None and bool(move.calls),
             "action": move.action,
             "competency_id": move.competency_id,
         }

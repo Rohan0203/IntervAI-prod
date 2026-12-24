@@ -7,11 +7,13 @@ import pytest
 from pydantic import ValidationError
 from synthetic import approved_plan, evidence, plan, turn
 
+from voice_interviewer.files import DataFolder, FileSessionStore
+from voice_interviewer.interviewer import Limits
 from voice_interviewer.model.interface import CallMetadata, Usage
 from voice_interviewer.record import CallRecord, SessionRecord, SessionStateError, StatusChange, Step, new_record
 from voice_interviewer.store import InMemorySessionStore, SessionConflictError, SessionNotFoundError
 
-STORES = [InMemorySessionStore]
+STORES = [lambda path: InMemorySessionStore(), lambda path: FileSessionStore(DataFolder(path))]
 NOW = datetime(2026, 12, 24, 9, 0, tzinfo=UTC)
 CALL = CallRecord(
     request_id="r1",
@@ -21,9 +23,9 @@ CALL = CallRecord(
 )
 
 
-@pytest.fixture(params=STORES)
-def store(request):
-    return request.param()
+@pytest.fixture(params=STORES, ids=["memory", "files"])
+def store(request, tmp_path):
+    return request.param(tmp_path / "data")
 
 
 def status(name, minute=0, end_reason=None):
@@ -172,6 +174,7 @@ LATER_APPROVAL = plan().approve(approved_by="someone-else", approved_at=NOW)
         (lambda old: with_session(old, approved_plan=OTHER_PLAN), "approved plan"),
         (lambda old: with_session(old, approved_plan=LATER_APPROVAL), "approved plan"),
         (lambda old: old.changed(owner_id="user-2"), "owner"),
+        (lambda old: old.changed(limits=Limits(max_model_calls=999)), "limits"),
         (lambda old: with_session(old, turns=(turn("t1", "interviewer"), *old.session.turns[1:])), "turns"),
         (lambda old: with_session(old, evidence=()), "evidence"),
         (lambda old: with_session(old, evidence=(evidence(claim="Another claim."),)), "evidence"),
@@ -186,7 +189,7 @@ LATER_APPROVAL = plan().approve(approved_by="someone-else", approved_at=NOW)
             "steps",
         ),
     ],
-    ids=["plan", "approval", "owner", "turn", "evidence lost", "claim", "calls", "history", "step", "action"],
+    ids=["plan", "approval", "owner", "limits", "turn", "evidence lost", "claim", "calls", "history", "step", "action"],
 )
 def test_what_was_recorded_cannot_be_replaced(store, change, problem):
     current = saved(store)
@@ -247,6 +250,7 @@ def test_a_record_that_skipped_validation_is_refused(store):
     [
         ({"history": ()}, "history"),
         ({"history": (status("in_progress"),)}, "from nothing to in_progress"),
+        ({"history": (status("abandoned"), status("in_progress"))}, "from nothing to abandoned"),
         ({"history": (status("created"),)}, "has turns"),
         ({"history": (status("created"), status("created"))}, "from created to created"),
         ({"history": (status("created"), status("in_progress"), status("created"))}, "from in_progress to created"),

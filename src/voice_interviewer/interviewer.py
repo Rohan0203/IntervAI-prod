@@ -11,7 +11,7 @@ interview counts as complete, and the limits. Nothing is stored here.
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from itertools import count
 from math import isfinite
@@ -93,9 +93,13 @@ _INTRODUCTION = (
 _LIMIT_CLOSING = "I have to stop here, because we have reached the {limit} limit for this interview. "
 _NOT_COVERED = "We did not get to every topic, and those will be shown as not discussed. "
 _THANKS = "Thank you for your time. A person will review the interview."
+_NOT_READ = (
+    "I could not read your last answer{reason}. I have not used it, and it is kept and marked as not read, not as a "
+    "poor answer. {advice} You can also tell me that you want to go on to something else."
+)
 
 ModelEndReason = Literal["all_covered", "candidate_stopped"]
-# With a limit no model is called, so the candidate's last answer has not been read for evidence.
+# With a limit no model is asked, so the candidate's last answer has not been read for evidence.
 LimitReason = Literal["time_limit", "call_limit", "context_limit"]
 
 
@@ -107,6 +111,7 @@ class Limits:
     max_model_calls: int = 150  # Corrections count. Retries inside the model adapter do not.
     max_context_chars: int = 100_000  # Sent in one call, without the output schema. Roughly 25,000 tokens.
     max_corrections: int = 1  # Times the model may replace an invalid reply, per move.
+    max_answer_chars: int = 10_000  # A longer answer is kept, but no model reads it. Roughly 1,700 words.
 
     def __post_init__(self) -> None:
         if not (isfinite(self.max_seconds) and self.max_seconds > 0):
@@ -114,6 +119,15 @@ class Limits:
         _require_whole(self, "max_model_calls", 1)
         _require_whole(self, "max_context_chars", 1)
         _require_whole(self, "max_corrections", 0)
+        _require_whole(self, "max_answer_chars", 1)
+
+    def describe(self) -> list[str]:
+        """The limits as lines for the candidate and the reviewer. This is the only text about them."""
+        return [
+            f"Time: {self.max_seconds / 60:g} minutes, from the first question. Your pauses count.",
+            f"Length: {self.max_model_calls} requests to the AI model, and {self.max_context_chars:,} characters in one request.",
+            f"One answer: {self.max_answer_chars:,} characters. A longer one is kept, but the interviewer cannot read it.",
+        ]
 
 
 @dataclass(frozen=True)
@@ -152,7 +166,7 @@ class Move:
     evidence: tuple[Evidence, ...]  # New items.
     corrected_evidence: tuple[Evidence, ...]  # Existing items, now with `superseded_by_turn`. Same ids.
     prompt_version: str
-    calls: tuple[CallMetadata, ...]  # In order. All but the last were rejected.
+    calls: tuple[CallMetadata, ...]  # In order. All but the last were rejected. Empty if no model was asked.
     rejections: tuple[str, ...]  # Why each was rejected.
 
 
@@ -179,10 +193,14 @@ class DraftMove(DomainModel):
     text: Text = Field(description="What you say to the candidate.")
 
 
-def next_move(session: Session, progress: Progress, model: TextModel, limits: Limits = Limits()) -> Move:
+def next_move(
+    session: Session, progress: Progress, model: TextModel, limits: Limits = Limits(), unread: Collection[str] = ()
+) -> Move:
     """Decide what the interviewer says next, normally with one model call.
 
-    A reached limit ends the interview without a call. Raises `ValueError` if it
+    `unread` names earlier answers that the model must not get. A reached limit
+    ends the interview without a call. An answer that is too long also gets no
+    call, but a request for a shorter one. Raises `ValueError` if it
     is the candidate's turn, and a `ModelError` if the model gives no usable
     move. Its `earlier_calls` and `metadata` cover every call made. Nothing has
     changed then, so the caller may try again.
@@ -190,11 +208,17 @@ def next_move(session: Session, progress: Progress, model: TextModel, limits: Li
     introduction = ""
     if not any(turn.speaker == "interviewer" for turn in session.turns):
         introduction = _INTRODUCTION.format(role=session.approved_plan.plan.role)
-    messages = build_messages(session, progress, limits)
+    last = session.turns[-1] if session.turns else None
+    too_long = last is not None and last.speaker == "candidate" and len(last.text) > limits.max_answer_chars
+    unread = {*unread, last.id} if too_long else unread
+    messages = build_messages(session, progress, limits, unread)
     if limit := _reached_limit(messages, progress.elapsed_seconds, progress.model_calls, limits):
         return _limit_move(session, limit, introduction)
-    if session.turns and session.turns[-1].speaker != "candidate":
+    if last and last.speaker != "candidate":
         raise ValueError("the last turn is the interviewer's; add the candidate's answer first")
+    if too_long:
+        reason = f", because it is longer than {limits.max_answer_chars:,} characters"
+        return ask_again(session, reason, "Please give a shorter one.")
 
     calls: list[CallMetadata] = []
     rejections: list[str] = []
@@ -202,7 +226,7 @@ def next_move(session: Session, progress: Progress, model: TextModel, limits: Li
     while True:
         try:
             reply = model.generate(request, DraftMove)
-            evidence, corrected = _check(session, reply.content, reply.metadata)
+            evidence, corrected = _check(session, reply.content, reply.metadata, unread)
             break
         except ModelError as error:
             error.earlier_calls = tuple(calls)
@@ -228,14 +252,21 @@ def next_move(session: Session, progress: Progress, model: TextModel, limits: Li
     )
 
 
-def build_messages(session: Session, progress: Progress, limits: Limits) -> list[Message]:
-    """The request for one move. Of the plan, it has only the mode, the role and the competency names."""
+def build_messages(
+    session: Session, progress: Progress, limits: Limits, unread: Collection[str] = ()
+) -> list[Message]:
+    """The request for one move. Of the plan, it has only the mode, the role and the competency names.
+
+    Unread answers are left out, or a blocked one would get every later request blocked too.
+    """
     plan = require_approved(session.approved_plan).plan
     # JSON, so nothing the candidate writes can look like another turn or field. The parts that change come last.
     context = {
         "role": plan.role,
         "competencies": [{"id": item.id, "name": item.name} for item in plan.competencies],
-        "transcript": [{"id": turn.id, "speaker": turn.speaker, "text": turn.text} for turn in session.turns],
+        "transcript": [
+            {"id": turn.id, "speaker": turn.speaker, "text": turn.text} for turn in session.turns if turn.id not in unread
+        ],
         "recorded_evidence": [
             {"id": item.id, "competency_id": item.competency_id, "turn_ids": item.turn_ids, "claim": item.claim}
             for item in session.active_evidence()
@@ -263,12 +294,24 @@ def _limit_move(session: Session, reason: LimitReason, introduction: str) -> Mov
     text = introduction + _LIMIT_CLOSING.format(limit="time" if reason == "time_limit" else "length")
     if "not_assessed" in session.coverage().values():
         text += _NOT_COVERED
+    return _move_without_model(text + _THANKS, asks_about=None, end_reason=reason)
+
+
+def ask_again(session: Session, reason: str = "", advice: str = "You can answer in other words.") -> Move:
+    """Tell the candidate that the last answer was not read, without a model call. The topic stays the same."""
+    topics = next((turn.asks_about for turn in reversed(session.turns) if turn.speaker == "interviewer"), ())
+    if not topics or session.turns[-1].speaker != "candidate":
+        raise ValueError("there is no answer to a question")
+    return _move_without_model(_NOT_READ.format(reason=reason, advice=advice), asks_about=topics[0], end_reason=None)
+
+
+def _move_without_model(text: str, *, asks_about: str | None, end_reason: LimitReason | None) -> Move:
     return Move(
-        text=text + _THANKS,
+        text=text,
         action=None,
         competency_id=None,
-        asks_about=None,
-        end_reason=reason,
+        asks_about=asks_about,
+        end_reason=end_reason,
         evidence=(),
         corrected_evidence=(),
         prompt_version=PROMPT_VERSION,
@@ -278,12 +321,14 @@ def _limit_move(session: Session, reason: LimitReason, introduction: str) -> Mov
 
 
 def _check(
-    session: Session, draft: DraftMove, metadata: CallMetadata
+    session: Session, draft: DraftMove, metadata: CallMetadata, unread: Collection[str]
 ) -> tuple[tuple[Evidence, ...], tuple[Evidence, ...]]:
     """Return the new and the corrected evidence, or raise `InvalidOutputError` naming every problem."""
     problems = _action_problems(draft, {item.id for item in session.approved_plan.plan.competencies})
     if not session.turns and (draft.action or draft.end_reason):
         problems.append("action and end_reason must be null before the candidate has said anything")
+    cited = {id for item in draft.evidence for id in item.turn_ids} | {item.corrected_by_turn for item in draft.corrections}
+    problems += [f"answer {id!r} was never read" for id in sorted(cited & set(unread))]
     active = {item.id: item for item in session.active_evidence()}
     corrections = {item.evidence_id: item.corrected_by_turn for item in draft.corrections}
     repeated = duplicates(item.evidence_id for item in draft.corrections)
