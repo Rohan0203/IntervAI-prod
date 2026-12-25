@@ -18,7 +18,7 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 ```
 
-On macOS or Linux, activate with `source .venv/bin/activate`. To use or test the Azure adapter, install `".[dev,azure]"` instead. The optional [local viewer](#look-at-runs-in-a-browser) needs `metrics` as well: `".[dev,azure,metrics]"`.
+On macOS or Linux, activate with `source .venv/bin/activate`. To install the test tools and Azure support in one step, use `python -m pip install -r requirements.txt` instead. To use or test the Azure adapter, install `".[dev,azure]"` instead. The optional [local viewer](#look-at-runs-in-a-browser) needs `metrics` as well: `".[dev,azure,metrics]"`.
 
 ## Try it in a terminal
 
